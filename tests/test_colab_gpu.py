@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import colab_gpu  # noqa: E402
 import mock_colab  # noqa: E402
 
 DRIVER = Path(__file__).resolve().parents[1] / 'colab_gpu.py'
@@ -32,6 +34,7 @@ class DriverTest(unittest.TestCase):
 
     def tearDown(self):
         self.server.shutdown()
+        self.server.server_close()
         subprocess.run(['pkill', '-f', str(self.root)], check=False)
         self.tmp.cleanup()
 
@@ -62,7 +65,7 @@ class HappyPath(DriverTest):
         data = self.root / 'data'
         data.mkdir()
         (data / 'in.txt').write_text('uploaded\n')
-        (data / 'big.in').write_bytes(os.urandom(70_000_001))  # three upload chunks
+        (data / 'big.in').write_bytes(os.urandom(70_000_001))  # nine upload chunks
         p, s = self.run_driver(self.run_args(script, '--put', f'{data}:data', '--env', 'GREETING=hello',
                                              '--', 'one'))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -115,6 +118,7 @@ class Failures(DriverTest):
         self.wait_for_job(proc)
         proc.kill()  # the driver gets no chance to clean up, like a reclaimed container
         proc.wait()
+        proc.stdout.close()
         name = next(iter(self.state.runtimes))
         for _ in range(60):
             if not self.state.runtimes:
@@ -156,6 +160,56 @@ class Failures(DriverTest):
         p, _ = self.run_driver(self.run_args(self.job('true\n')))
         self.assertEqual(p.returncode, 1)
         self.assertIn('COLAB_REFRESH_TOKEN', p.stdout)
+
+    def test_self_delete_keeps_trying_until_the_api_takes_it(self):
+        # The agent used to give up after 6 tries; now it keeps going and re-reads token.json each time.
+        proc = subprocess.Popen(self.run_args(self.job('echo started\nsleep 120\n'), '--grace-minutes', '0.05',
+                                              '--tick', '0.2'),
+                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.wait_for_job(proc)
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        self.state.reject_tokens = True  # every access token is now refused, as if it had expired
+        name = next(iter(self.state.runtimes))
+        agent_log = self.root / 'content' / 'claude-jobs' / name.split('/')[1] / 'ctl' / 'agent.log'
+        for _ in range(240):
+            if agent_log.exists() and 'self-delete attempt 8 failed' in agent_log.read_text():
+                break
+            time.sleep(0.25)
+        else:
+            self.fail('agent stopped retrying: ' + (agent_log.read_text() if agent_log.exists() else 'no log'))
+        self.assertIn(name, self.state.runtimes)
+        self.state.reject_tokens = False
+        for _ in range(120):
+            if not self.state.runtimes:
+                break
+            time.sleep(0.25)
+        self.assert_no_live_runtimes()
+        self.assertEqual(self.state.deleted_by[name], 'claude-colab-gpu-agent')
+        self.assertIn('self-delete accepted', agent_log.read_text())
+
+    def test_grace_is_capped(self):
+        p, _ = self.run_driver(self.run_args(self.job('true\n'), '--grace-minutes', '50'))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('--grace-minutes', p.stdout)
+        self.assertEqual(self.state.runtimes, {})
+        self.assertEqual(self.state.deleted, [])
+
+    def test_lost_chunk_response_does_not_corrupt_upload(self):
+        # The runtime writes chunk 2 but the answer never arrives. Resending only that chunk would
+        # append it twice; the whole file must be sent again and arrive intact.
+        self.state.drop_chunk = 2
+        data = self.root / 'big.in'
+        data.write_bytes(os.urandom(3 * colab_gpu.CHUNK + 5))
+        script = self.job('stat -c %s "$IN/big.in" > "$OUT/size"\n'
+                          'cmp "$IN/big.in" "$JOB/../../../big.in" && echo same >> "$OUT/size"\n')
+        p, s = self.run_driver(self.run_args(script, '--put', str(data)))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.state.dropped, 1)
+        self.assertIn('整个文件重传', p.stdout)
+        self.assertEqual((self.root / 'out' / 'size').read_text(), f'{3 * colab_gpu.CHUNK + 5}\nsame\n')
+        self.assert_no_live_runtimes()
 
     def wait_for_job(self, proc):
         for _ in range(120):
@@ -199,6 +253,42 @@ class Sweep(DriverTest):
         self.assertIn('SUBSCRIPTION_TIER_PRO', p.stdout)
         self.assertIn('L4/STANDARD', p.stdout)
         self.assertNotIn('mock-access', p.stdout)
+
+
+class TokenRefresh(unittest.TestCase):
+    """The heartbeat asks for a token that outlives the grace period, not just the next 5 minutes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.server, self.state, base = mock_colab.serve(self.tmp.name)
+        self.saved = colab_gpu.TOKEN_URI, dict(os.environ)
+        colab_gpu.TOKEN_URI = base + '/token'
+        os.environ.update(COLAB_CLIENT_ID='1-id.apps.googleusercontent.com', COLAB_CLIENT_SECRET='GOCSPX-secret',
+                          COLAB_REFRESH_TOKEN='good-refresh', COLAB_QUOTA_PROJECT='demo-project')
+
+    def tearDown(self):
+        colab_gpu.TOKEN_URI = self.saved[0]
+        os.environ.clear()
+        os.environ.update(self.saved[1])
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def test_min_valid_forces_refresh(self):
+        auth = colab_gpu.Auth()
+        auth.token()
+        self.assertEqual(self.state.token_requests, 1)
+        auth.expiry = time.time() + 600  # 10 minutes left, as 50 minutes into a long render
+        auth.token()
+        self.assertEqual(self.state.token_requests, 1, 'more than 5 minutes left: no refresh needed')
+        auth.token(min_valid=10 * 60 + 300)  # grace 10 min + 5 min of retries
+        self.assertEqual(self.state.token_requests, 2)
+        self.assertGreater(auth.expiry - time.time(), 10 * 60 + 300)
+        auth.token(min_valid=10 * 60 + 300)
+        self.assertEqual(self.state.token_requests, 2, 'a fresh token is reused')
+
+    def test_max_grace_leaves_room_in_an_hour_token(self):
+        self.assertLess(colab_gpu.MAX_GRACE_MINUTES * 60 + 300, 3599)
 
 
 if __name__ == '__main__':

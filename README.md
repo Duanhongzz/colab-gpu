@@ -58,9 +58,9 @@ python3 $G/colab_gpu.py sweep       # 删掉本工具遗留的过期实例
 
 产物默认存到 `/mnt/project-files/renders/<时间>-<任务名>/`（Claude 项目线程里有这个共享目录），没有的话存到当前目录下的 `tmp/colab/<时间>-<任务名>/`。`--to` 指定目录，`--drive` 另传一份到 Google Drive「Claude 渲染」文件夹并返回链接。
 
-常用参数：`--gpu L4,T4`（按顺序试）、`--high-mem`、`--put 本地[:实例上的路径]`（可多次）、`--script 脚本` 或 `--cmd '一行 bash'`、`--env K=V`、`--get 通配符`（只取部分产物）、`--max-minutes 100`（0–690）、`--grace-minutes 10`、`--max-download-mb 3000`。`--` 之后的参数传给任务脚本。
+常用参数：`--gpu L4,T4`（按顺序试）、`--high-mem`、`--put 本地[:实例上的路径]`（可多次）、`--script 脚本` 或 `--cmd '一行 bash'`、`--env K=V`、`--get 通配符`（只取部分产物）、`--max-minutes 100`（0–690）、`--grace-minutes 10`（最多 45）、`--max-download-mb 3000`。`--` 之后的参数传给任务脚本。
 
-**上传很慢（实测约 0.2 MB/秒），下载很快。**大文件（字体、贴图、素材包）别用 `--put`，在任务里从公开地址下载或在实例上 `apt-get` 安装；取回成品不用担心。
+**上传很慢（实测约 0.2 MB/秒），下载很快。**上传按 8 MB 一块分段发，任何一块出错就整个文件重传（最多 4 次），传完核对实例上的文件大小。大文件（字体、贴图、素材包）别用 `--put`，在任务里从公开地址下载或在实例上 `apt-get` 安装；取回成品不用担心。
 
 ### 例子
 
@@ -88,7 +88,7 @@ python3 $G/colab_gpu.py run --name film --gpu L4,T4 --put tools/my-film:my-film 
 
 1. 正常结束、任务报错、超时：调度脚本在 `finally` 里删实例，并查到 404 才算删掉。
 2. 调度脚本收到 SIGTERM / SIGINT / SIGHUP：同上，删除期间忽略后续信号。
-3. 调度脚本被强杀（容器被回收）：实例上的看门程序 10 分钟（`--grace-minutes`）收不到心跳，就杀掉任务、用调度脚本每分钟送来的短期令牌（1 小时有效）删掉自己。
+3. 调度脚本被强杀（容器被回收）：实例上的看门程序 10 分钟（`--grace-minutes`）收不到心跳，就杀掉任务、用调度脚本每分钟送来的短期访问令牌删掉自己。送去的令牌保证在宽限期之后还能用至少 5 分钟（所以宽限期最多 45 分钟）；删除失败就一直重试，每次重读令牌，不会中途放弃。
 4. 无论如何：实例 id 里写着截止时间（`claude-d<分钟>-xxxxxx`），超过 `--max-minutes` 加两倍宽限期，看门程序自删；下次任何 `run` 或 `sweep` 也会删掉过期的。不碰人自己在浏览器里开的实例（除非 `sweep --everything`）。
 
 任务时长上限默认 100 分钟：Claude 云端的后台命令最长 2 小时，回合结束后后台命令会被停，所以长任务要在同一回合里等它跑完；更长的渲染按帧段拆开跑。
@@ -114,4 +114,6 @@ python3 $G/colab_gpu.py run --name film --gpu L4,T4 --put tools/my-film:my-film 
 python3 -m unittest discover -s tests -v
 ```
 
-`tests/mock_colab.py` 按公开的接口文档模拟 Colab API、MCP、实例文件接口和 Google 令牌接口，"实例"就是本机进程。14 项测试覆盖：正常取回（含 70 MB 分块上传和下载）、只取部分文件、任务报错、超时、SIGTERM、调度脚本被 SIGKILL 后实例自毁、换卡、不合格的卡不申请、清理只动过期的本工具实例、refresh token 失效不泄露、粘贴错误自动纠正、访问令牌填错位置、缺变量提示、doctor。
+`tests/mock_colab.py` 按公开的接口文档模拟 Colab API、MCP、实例文件接口和 Google 令牌接口，"实例"就是本机进程。`tests/test_colab_gpu.py` 的 19 项测试覆盖：正常取回（含 70 MB 分块上传和下载）、分块上传时一块的回应丢了仍完整送达、只取部分文件、任务报错、超时、SIGTERM、调度脚本被 SIGKILL 后实例自毁、令牌被拒时自删持续重试直到成功、心跳令牌按宽限期提前换新、宽限期上限、换卡、不合格的卡不申请、清理只动过期的本工具实例、refresh token 失效不泄露、粘贴错误自动纠正、访问令牌填错位置、缺变量提示、doctor。`tests/test_lib_sh.py` 的 5 项测试用假的 curl 检查 `blender_bin`：sha256 不对或下载失败时报错退出、不解压、Blender 不会运行。
+
+每次推送和拉取请求都会由 GitHub Actions（`.github/workflows/test.yml`）跑这套测试，不需要任何凭据。

@@ -61,9 +61,15 @@ def stop(proc):
 
 
 def delete_runtime(reason):
-    """Ask Colab to unassign this runtime. Returns only if every attempt failed."""
+    """Ask Colab to unassign this runtime, and keep asking until it says yes.
+
+    This is the last line of defence, so it never gives up: each try re-reads ctl/token.json, in case
+    the driver comes back and leaves a fresh token. The hard deadline in the runtime id lets a later
+    sweep delete the runtime should every try fail.
+    """
     note('self-delete: ' + reason)
-    for attempt in range(6):
+    attempt = 0
+    while True:
         try:
             token = json.load(open(os.path.join(CTL, 'token.json')))
             req = urllib.request.Request(
@@ -75,9 +81,10 @@ def delete_runtime(reason):
             urllib.request.urlopen(req, timeout=60).read()
             note('self-delete accepted')
             return
-        except Exception as exc:  # keep trying: this is the last line of defence
+        except Exception as exc:
             note(f'self-delete attempt {attempt + 1} failed: {type(exc).__name__}: {exc}')
-            time.sleep(10 * (attempt + 1))
+        time.sleep(min(60, TICK * (attempt + 1)))
+        attempt += 1
 
 
 def main():

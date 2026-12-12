@@ -1,0 +1,17 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # Standard library only, against tests/mock_colab.py: no Google account or secrets involved.
+      - run: python3 --version && python3 -m unittest discover -s tests -v
