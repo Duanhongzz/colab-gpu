@@ -2,13 +2,14 @@
 """Rent a Colab GPU from a Claude Code cloud session, run one job, bring the outputs back,
 and always give the runtime back.
 
+    python3 colab_gpu.py doctor --setup   # first time: which SETUP.md step is not done yet
     python3 colab_gpu.py doctor
     python3 colab_gpu.py run --name probe --gpu L4,T4 --script jobs/probe.sh
     python3 colab_gpu.py sweep
 
 Credentials come from environment variables that the person sets in the cloud environment:
 COLAB_CLIENT_ID, COLAB_CLIENT_SECRET, COLAB_REFRESH_TOKEN and COLAB_QUOTA_PROJECT.
-Standard library only. See README.md next to this file.
+Standard library only. See README.md (README.en.md) and SETUP.md (SETUP.en.md) next to this file.
 """
 import argparse
 import base64
@@ -16,6 +17,7 @@ import fnmatch
 import json
 import os
 import posixpath
+import re
 import shlex
 import signal
 import sys
@@ -128,18 +130,18 @@ def clean_credential(name, value):
 class Auth:
     NEED = ('COLAB_CLIENT_ID', 'COLAB_CLIENT_SECRET', 'COLAB_REFRESH_TOKEN')
 
-    def __init__(self):
+    def __init__(self, quiet=False):
         missing = [k for k in self.NEED if not os.environ.get(k)]
         if missing:
             raise Fail('缺环境变量 ' + '、'.join(missing) + '。请在 Project settings → 云端环境里添加，'
-                       '新开的会话才读得到。')
+                       '新开的会话才读得到。设置步骤见 SETUP.md（SETUP.en.md），doctor --setup 会指出卡在哪一步。')
         self.cred = {}
         for k in self.NEED + ('COLAB_QUOTA_PROJECT',):
             self.cred[k], notes = clean_credential(k, os.environ.get(k, ''))
-            if notes:
+            if notes and not quiet:
                 log(f'提醒：{k} {"；".join(notes)}。建议到 Project settings → 云端环境里改正。')
         self.quota = self.cred['COLAB_QUOTA_PROJECT']
-        self.access, self.expiry, self.scopes = '', 0.0, []
+        self.access, self.expiry, self.scopes, self.error = '', 0.0, [], ''
 
     def token(self, min_valid=300):
         """An access token that stays valid for at least `min_valid` more seconds."""
@@ -152,8 +154,9 @@ class Auth:
         status, _, raw = http('POST', TOKEN_URI, {'content-type': 'application/x-www-form-urlencoded'}, form)
         data = json.loads(raw or b'{}') if raw[:1] == b'{' else {}
         if status != 200 or 'access_token' not in data:
+            self.error = data.get('error', '') or f'HTTP {status}'
             hint = ('refresh token 失效了（被撤销、超过 6 个月没用，或 OAuth 应用还在「测试」状态，7 天就过期）。'
-                    '按 README 重新拿一个，填回环境变量。') if data.get('error') == 'invalid_grant' else ''
+                    '按 SETUP.md 第 6 步重新拿一个，填回环境变量。') if data.get('error') == 'invalid_grant' else ''
             raise Fail(f'换访问令牌失败：{status} {data.get("error", "")} {data.get("error_description", "")} {hint}')
         self.access = data['access_token']
         self.expiry = time.time() + int(data.get('expires_in', 3600))
@@ -675,7 +678,168 @@ def drive_upload(auth, files, folder_name):
     return links
 
 
-def cmd_doctor(_a):
+# --- doctor --setup: walk SETUP.md step by step, never printing a credential -----------------------
+
+SCOPE_COLAB = 'https://www.googleapis.com/auth/colaboratory'
+SCOPE_DRIVE = 'https://www.googleapis.com/auth/drive.file'
+PROJECT_ID = re.compile(r'[a-z][a-z0-9-]{4,28}[a-z0-9]')
+
+
+class Stuck(Fail):
+    """doctor --setup found the first SETUP.md step that is not done."""
+
+    def __init__(self, step, why):
+        super().__init__(why)
+        self.step = step
+
+
+def check_env_formats():
+    """Check the four variables one by one. Returns {name: cleaned value}; raises Stuck at the first hard problem."""
+    rules = {  # name: (SETUP step the value comes from, test, what is wrong when the test fails)
+        'COLAB_CLIENT_ID': (5, lambda v: v.endswith('.apps.googleusercontent.com'),
+                            '不像客户端 ID：应以 .apps.googleusercontent.com 结尾'),
+        'COLAB_CLIENT_SECRET': (5, lambda v: v.startswith('GOCSPX-'),
+                                '不像客户端密钥：应以 GOCSPX- 开头'),
+        'COLAB_REFRESH_TOKEN': (6, lambda v: v.startswith('1//'),
+                                '不像 refresh token：应以 1// 开头'),
+        'COLAB_QUOTA_PROJECT': (1, lambda v: bool(PROJECT_ID.fullmatch(v)) or v.isdigit(),
+                                '不像 Project ID：6–30 个小写字母、数字或连字符，字母开头（填成了项目名称？）'),
+    }
+    values, stuck = {}, None
+    for name, (step, ok, wrong) in rules.items():
+        raw = os.environ.get(name, '')
+        if not raw.strip():
+            if name == 'COLAB_QUOTA_PROJECT':
+                print(f'  ! {name}：没设置。能用，但用量算在 OAuth 客户端所在项目上；'
+                      f'出现 quota 或 API 未启用的报错时补上它（第 7 步）')
+                values[name] = ''
+                continue
+            print(f'  ✗ {name}：没设置')
+            stuck = stuck or Stuck(7, f'{name} 没设置：把第 {step} 步得到的值填进 Claude 云端环境的环境变量，再新开一个会话')
+            continue
+        try:
+            value, notes = clean_credential(name, raw)
+        except Fail:
+            print(f'  ✗ {name}：填成了访问令牌（ya29. 开头，1 小时就过期）')
+            stuck = stuck or Stuck(6, '要填 Playground 返回结果里 refresh_token 的值（1// 开头），不是 access_token')
+            continue
+        notes = [n for n in notes if not n.startswith('看起来不像')]
+        if name == 'COLAB_REFRESH_TOKEN' and value.startswith('4/'):
+            print(f'  ✗ {name}：填成了授权码（4/ 开头，只能用一次）')
+            stuck = stuck or Stuck(6, '先在 Playground 点「Exchange authorization code for tokens」，'
+                                      '再复制结果里 refresh_token 的值（1// 开头）')
+            continue
+        if not ok(value):
+            print(f'  ✗ {name}：{wrong}')
+            stuck = stuck or Stuck(step, f'{name} {wrong}')
+            continue
+        fixed = f'（已自动{"、".join(notes)}，建议在云端环境里改正）' if notes else ''
+        number = '（填的是项目编号，也能用）' if name == 'COLAB_QUOTA_PROJECT' and value.isdigit() else ''
+        print(f'  ✓ {name}：已设置，格式对{number}{fixed}')
+        values[name] = value
+    if stuck:
+        raise stuck
+    return values
+
+
+def token_problem(error):
+    """Map an OAuth token endpoint error to (SETUP step, explanation)."""
+    if error in ('invalid_client', 'deleted_client'):
+        return 5, ('Google 不认这对客户端 ID 和密钥：两者要来自同一个客户端，且客户端没被删除。'
+                   '重新复制两个值；重置过密钥的话 refresh token 也要在第 6 步重拿')
+    if error == 'unauthorized_client':
+        return 6, ('refresh token 不是用这个客户端换出来的：多半是 Playground 齿轮里没勾'
+                   '「Use your own OAuth credentials」。勾上、填自己的 ID 和密钥后重新授权')
+    if error == 'invalid_grant':
+        return 4, ('refresh token 已失效（被撤销，或应用还在「测试」状态，7 天就过期）。'
+                   '先确认第 4 步已发布为正式版，再按第 6 步重拿一个；测试状态下拿的令牌发布后也要重拿')
+    return 6, f'换访问令牌失败（{error}）。按第 6 步重新拿 refresh token'
+
+
+def api_problem(e, what):
+    """Map an ApiError from a Colab or Drive call to (SETUP step, explanation)."""
+    if e.reason == 'SERVICE_DISABLED' or 'has not been used' in str(e) or 'is disabled' in str(e):
+        return 2, f'{what} 在这个 Google Cloud 项目里没启用：到 API 库点「启用」，等几分钟再试'
+    if e.reason in ('USER_PROJECT_DENIED', 'CONSUMER_INVALID') or 'quota project' in str(e).lower():
+        return 1, ('COLAB_QUOTA_PROJECT 指的项目不存在或你没有权限：要填第 1 步那个项目的 Project ID，'
+                   '并用创建它的 Google 账号授权')
+    if e.http == 401:
+        return 6, '访问令牌被拒：按第 6 步重新拿 refresh token'
+    if e.http == 403:
+        return 6, f'没有权限（{e.status} {e.reason}）：确认第 6 步授权时勾了 colaboratory 范围，并用订阅了 Colab 的账号登录'
+    return 0, f'{what} 返回 {e.http} {e.status} {e.reason}'.rstrip()
+
+
+def setup_checks():
+    """Run the SETUP.md checks in order. Returns the tier; raises Stuck at the first step that is not done."""
+    print('▸ 环境变量（只看格式，不显示值）')
+    check_env_formats()
+    auth = Auth(quiet=True)
+
+    print('▸ 用 refresh token 换访问令牌')
+    try:
+        auth.token()
+    except Fail:
+        if not auth.error:  # the network, not the credentials
+            raise
+        print(f'  ✗ 失败：{auth.error}')
+        raise Stuck(*token_problem(auth.error))
+    print('  ✓ 成功，授权范围：' + ', '.join(s.rsplit('/', 1)[-1] for s in auth.scopes))
+    if SCOPE_COLAB not in auth.scopes:
+        print('  ✗ 令牌里没有 colaboratory 范围')
+        raise Stuck(6, f'授权时 scope 要包含 {SCOPE_COLAB}，然后重新换 refresh token')
+
+    print('▸ Colab API 是否在项目里启用')
+    colab = Colab(auth)
+    try:
+        tier = colab.subscription()
+    except ApiError as e:
+        print(f'  ✗ {e.http} {e.status} {e.reason}'.rstrip())
+        raise Stuck(*api_problem(e, 'Colab API'))
+    print('  ✓ 已启用，接口能调用')
+
+    print('▸ Colab 订阅档位')
+    eligible = None
+    try:
+        eligible = [s['key'] for s in colab.specs() if s.get('eligible')]
+    except ApiError as e:
+        print(f'  ! 读不到可用规格：{e.http} {e.status}')
+    gpus = sorted({k.get('accelerator') for k in eligible or [] if k.get('variant') == 'VARIANT_GPU'})
+    if tier in ('SUBSCRIPTION_TIER_PRO', 'SUBSCRIPTION_TIER_PRO_PLUS'):
+        print(f'  ✓ {tier}，能开的显卡：' + (', '.join(gpus) or '无'))
+    else:
+        print(f'  ! {tier}：没有付费档，开 GPU 要有计算单元（见 SETUP.md「开始前」）。能开的显卡：' + (', '.join(gpus) or '无'))
+    if eligible is not None and not gpus:
+        raise Stuck(0, '这个账号现在开不了任何显卡：买 Colab Pro 或计算单元后再试')
+
+    if SCOPE_DRIVE in auth.scopes:
+        print('▸ Google Drive API（可选，--drive 用）')
+        status, _, raw = http('GET', f'{DRIVE}/drive/v3/files?pageSize=1&fields=files(id)', auth.headers())
+        if status < 400:
+            print('  ✓ 已启用')
+        else:
+            e = api_error(status, raw)
+            print(f'  ! 不能用（{e.status} {e.reason}）：只影响 --drive。' + (
+                '要用的话在第 2 步也启用 Google Drive API' if e.reason == 'SERVICE_DISABLED' else '').rstrip())
+    return tier
+
+
+def cmd_setup(_a):
+    print('按 SETUP.md（英文 SETUP.en.md）逐步检查一次性设置。')
+    try:
+        setup_checks()
+    except Stuck as e:
+        where = '「开始前」' if e.step == 0 else f'第 {e.step} 步'
+        en = 'Before you start' if e.step == 0 else f'step {e.step}'
+        print(f'\n卡在 SETUP.md {where}（SETUP.en.md: {en}）：{e}')
+        return 1
+    print('\n一次性设置都做好了。下一步：python3 colab_gpu.py run --name probe --gpu L4,T4 --script jobs/probe.sh')
+    return 0
+
+
+def cmd_doctor(a):
+    if a.setup:
+        return cmd_setup(a)
     auth = Auth()
     log('环境变量齐全' + ('' if auth.quota else '（没设 COLAB_QUOTA_PROJECT：若报 quota/API 未启用，补上它）'))
     auth.token()
@@ -723,7 +887,9 @@ def env_pair(text):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='cmd_name', required=True)
-    sub.add_parser('doctor', help='检查凭据、订阅、可用 GPU 和遗留实例')
+    d = sub.add_parser('doctor', help='检查凭据、订阅、可用 GPU 和遗留实例')
+    d.add_argument('--setup', action='store_true',
+                   help='按 SETUP.md 逐步检查一次性设置，指出卡在哪一步（不显示任何凭据）')
     sub.add_parser('ls', help='列出实例')
     s = sub.add_parser('sweep', help='删除本工具遗留的过期实例')
     s.add_argument('--all-mine', action='store_true', help='删除本工具开的全部实例（含正在跑的）')
