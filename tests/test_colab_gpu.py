@@ -1,0 +1,205 @@
+"""End-to-end tests of colab_gpu.py against mock_colab.py. Every exit path must give the runtime back.
+
+    python3 -m unittest discover -s tests -v
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mock_colab  # noqa: E402
+
+DRIVER = Path(__file__).resolve().parents[1] / 'colab_gpu.py'
+
+
+class DriverTest(unittest.TestCase):
+    fail_accelerators = ()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self.tmp.name))
+        self.server, self.state, self.base = mock_colab.serve(self.root, self.fail_accelerators)
+        self.env = dict(os.environ, COLAB_GPU_API=self.base, COLAB_GPU_TOKEN_URI=self.base + '/token',
+                        COLAB_GPU_REMOTE_ROOT=str(self.root / 'content' / 'claude-jobs'),
+                        COLAB_CLIENT_ID='1-id.apps.googleusercontent.com', COLAB_CLIENT_SECRET='GOCSPX-secret', COLAB_REFRESH_TOKEN='good-refresh',
+                        COLAB_QUOTA_PROJECT='demo-project')
+
+    def tearDown(self):
+        self.server.shutdown()
+        subprocess.run(['pkill', '-f', str(self.root)], check=False)
+        self.tmp.cleanup()
+
+    def job(self, text):
+        path = self.root / 'job.sh'
+        path.write_text(text)
+        return path
+
+    def run_args(self, script, *extra):
+        return [sys.executable, str(DRIVER), 'run', '--name', 't', '--script', str(script),
+                '--to', str(self.root / 'out'), '--poll', '0.5', '--report', '1', '--tick', '0.5', *extra]
+
+    def run_driver(self, args, timeout=90):
+        p = subprocess.run(args, env=self.env, capture_output=True, text=True, timeout=timeout)
+        summary = next((json.loads(line[8:]) for line in p.stdout.splitlines() if line.startswith('SUMMARY ')), None)
+        return p, summary
+
+    def assert_no_live_runtimes(self):
+        self.assertEqual(self.state.runtimes, {}, 'a runtime was left running')
+
+
+class HappyPath(DriverTest):
+    def test_outputs_come_back_and_runtime_is_deleted(self):
+        script = self.job('echo "gpu job $1"\nmkdir -p "$OUT/frames"\nprintf png > "$OUT/frames/0001.png"\n'
+                          'head -c 70000000 /dev/zero > "$OUT/big.bin"\necho "$GREETING" > "$OUT/env.txt"\n'
+                          'cat "$IN/data/in.txt" >> "$OUT/env.txt"\nstat -c %s "$IN/data/big.in" >> "$OUT/env.txt"\n'
+                          'cmp "$IN/data/big.in" "$JOB/../../../data/big.in" && echo same >> "$OUT/env.txt"\n')
+        data = self.root / 'data'
+        data.mkdir()
+        (data / 'in.txt').write_text('uploaded\n')
+        (data / 'big.in').write_bytes(os.urandom(70_000_001))  # three upload chunks
+        p, s = self.run_driver(self.run_args(script, '--put', f'{data}:data', '--env', 'GREETING=hello',
+                                             '--', 'one'))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(s['state'], 'done')
+        self.assertEqual(s['spec'], 'L4/STANDARD')
+        out = self.root / 'out'
+        self.assertEqual((out / 'frames' / '0001.png').read_text(), 'png')
+        self.assertEqual((out / 'big.bin').stat().st_size, 70000000)
+        self.assertEqual((out / 'env.txt').read_text(), 'hello\nuploaded\n70000001\nsame\n')
+        self.assertIn('gpu job one', (out / 'job.log').read_text())
+        self.assertEqual(list(s['cleanup'].values()), ['deleted'])
+        self.assert_no_live_runtimes()
+        self.assertEqual(self.state.deleted_by[s['runtime']], 'claude-colab-gpu')
+
+    def test_get_filters_outputs(self):
+        script = self.job('mkdir -p "$OUT/frames"; echo a > "$OUT/frames/1.png"; echo b > "$OUT/film.mp4"\n')
+        p, s = self.run_driver(self.run_args(script, '--get', '*.mp4'))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual([Path(x).name for x in s['outputs']], ['film.mp4'])
+        self.assert_no_live_runtimes()
+
+
+class Failures(DriverTest):
+    def test_failing_job_still_deletes(self):
+        p, s = self.run_driver(self.run_args(self.job('echo boom >&2\nexit 3\n')))
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual((s['state'], s['exit_code']), ('failed', 3))
+        self.assertIn('boom', (self.root / 'out' / 'job.log').read_text())
+        self.assert_no_live_runtimes()
+
+    def test_time_limit_kills_job_and_deletes(self):
+        p, s = self.run_driver(self.run_args(self.job('sleep 120\n'), '--max-minutes', '0.05'))
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(s['state'], 'timeout')
+        self.assert_no_live_runtimes()
+
+    def test_sigterm_deletes(self):
+        proc = subprocess.Popen(self.run_args(self.job('echo started\nsleep 120\n')), env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.wait_for_job(proc)
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 130, out)
+        self.assertIn('interrupted-SIGTERM', out)
+        self.assert_no_live_runtimes()
+
+    def test_sigkill_runtime_deletes_itself(self):
+        proc = subprocess.Popen(self.run_args(self.job('echo started\nsleep 120\n'), '--grace-minutes', '0.1'),
+                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.wait_for_job(proc)
+        proc.kill()  # the driver gets no chance to clean up, like a reclaimed container
+        proc.wait()
+        name = next(iter(self.state.runtimes))
+        for _ in range(60):
+            if not self.state.runtimes:
+                break
+            time.sleep(0.5)
+        self.assert_no_live_runtimes()
+        self.assertEqual(self.state.deleted_by[name], 'claude-colab-gpu-agent')
+        job = self.root / 'content' / 'claude-jobs' / name.split('/')[1]
+        self.assertEqual(json.loads((job / 'ctl' / 'status.json').read_text())['state'], 'orphaned')
+        self.assertIn('self-delete accepted', (job / 'ctl' / 'agent.log').read_text())
+
+    def test_bad_refresh_token_creates_nothing(self):
+        self.env['COLAB_REFRESH_TOKEN'] = 'zz-secret-refresh-zz'
+        p, s = self.run_driver(self.run_args(self.job('true\n')))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('invalid_grant', p.stdout)
+        self.assertNotIn('zz-secret-refresh-zz', p.stdout + p.stderr)
+        self.assertEqual(self.state.deleted, [])
+        self.assert_no_live_runtimes()
+
+    def test_secret_pasted_from_playground_request_still_works(self):
+        # The Playground request line runs on: client_secret=GOCSPX-…&scope=&grant_type=authorization_code
+        self.env['COLAB_CLIENT_SECRET'] = ' GOCSPX-secret&scope=&grant_type=authorization_code\n'
+        p = subprocess.run([sys.executable, str(DRIVER), 'doctor'], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('截掉了 & 之后', p.stdout)
+        self.assertNotIn('GOCSPX-secret', p.stdout + p.stderr)
+
+    def test_access_token_in_place_of_refresh_token_is_explained(self):
+        self.env['COLAB_REFRESH_TOKEN'] = 'ya29.zz-secret-access-zz'
+        p = subprocess.run([sys.executable, str(DRIVER), 'doctor'], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('refresh_token', p.stdout)
+        self.assertNotIn('zz-secret-access-zz', p.stdout + p.stderr)
+        self.assertEqual(self.state.runtimes, {})
+
+    def test_missing_env_is_explained(self):
+        del self.env['COLAB_REFRESH_TOKEN']
+        p, _ = self.run_driver(self.run_args(self.job('true\n')))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('COLAB_REFRESH_TOKEN', p.stdout)
+
+    def wait_for_job(self, proc):
+        for _ in range(120):
+            if list((self.root / 'content' / 'claude-jobs').glob('*/ctl/status.json')):
+                return
+            time.sleep(0.25)
+        proc.kill()
+        self.fail('job never started: ' + proc.communicate()[0])
+
+
+class Fallback(DriverTest):
+    fail_accelerators = ('L4',)
+
+    def test_falls_back_to_next_gpu(self):
+        p, s = self.run_driver(self.run_args(self.job('echo ok\n'), '--gpu', 'L4,T4'))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(s['spec'], 'T4/STANDARD')
+        self.assertIn('L4/STANDARD 现在拿不到', p.stdout)
+        self.assert_no_live_runtimes()
+
+    def test_ineligible_gpu_is_refused_before_creating(self):
+        p, _ = self.run_driver(self.run_args(self.job('echo ok\n'), '--gpu', 'A100'))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('没有可用的 A100', p.stdout)
+        self.assertEqual(self.state.deleted, [])
+
+
+class Sweep(DriverTest):
+    def test_sweep_only_touches_expired_runtimes_of_this_tool(self):
+        now_min = int(time.time() / 60)
+        for rid in (f'claude-d{now_min - 30}-aaaaaa', f'claude-d{now_min + 60}-bbbbbb', 'users-own-notebook'):
+            self.state.runtimes['runtimes/' + rid] = {'name': 'runtimes/' + rid, 'runtimeSpec': {}}
+        p = subprocess.run([sys.executable, str(DRIVER), 'sweep'], env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.state.deleted, [f'runtimes/claude-d{now_min - 30}-aaaaaa'])
+        self.assertEqual(len(self.state.runtimes), 2)
+
+    def test_doctor(self):
+        p = subprocess.run([sys.executable, str(DRIVER), 'doctor'], env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('SUBSCRIPTION_TIER_PRO', p.stdout)
+        self.assertIn('L4/STANDARD', p.stdout)
+        self.assertNotIn('mock-access', p.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()
