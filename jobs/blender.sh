@@ -14,7 +14,7 @@
 # Env: BLENDER_VERSION (default 5.1.2); ENCODE=<pattern under OUT>:<fps>:<name.mp4> cuts a video afterwards.
 set -euo pipefail
 source "$LIB/lib.sh"
-BIN=$(blender_bin)
+BIN=$(blender_bin) || exit 1
 GPU=$(gpu_setup_py)
 args=()
 for a in "$@"; do

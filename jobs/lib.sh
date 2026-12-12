@@ -1,7 +1,8 @@
 # Helpers for jobs on the Colab runtime. colab_gpu.py uploads this folder to $LIB on every run.
 #   source "$LIB/lib.sh"
 
-# Prints the path of a checksum-verified Blender, downloading it once per runtime.
+# Prints the path of a checksum-verified Blender, downloading it once per runtime. Returns 1 on any
+# download, checksum or unpacking failure, so call it as BIN=$(blender_bin) || exit 1.
 blender_bin() {
   local version="${BLENDER_VERSION:-5.1.2}" cache="${BLENDER_CACHE:-/content/blender}"
   local series="${version%.*}" tarball="blender-$version-linux-x64.tar.xz"
@@ -10,9 +11,13 @@ blender_bin() {
   if [ ! -x "$bin" ]; then
     mkdir -p "$cache"
     echo "== 下载 Blender $version" >&2
-    curl -fsSL --retry 3 -o "$cache/$tarball" "$base/$tarball"
-    (cd "$cache" && curl -fsSL --retry 3 "$base/blender-$version.sha256" | grep " $tarball\$" | sha256sum -c - >&2)
-    tar -xf "$cache/$tarball" -C "$cache"
+    # Called as BIN=$(blender_bin), where bash drops set -e: every step checks itself.
+    curl -fsSL --retry 3 -o "$cache/$tarball" "$base/$tarball" ||
+      { echo "== 下载 Blender $version 失败" >&2; rm -f "$cache/$tarball"; return 1; }
+    (cd "$cache" && curl -fsSL --retry 3 "$base/blender-$version.sha256" | grep " $tarball\$" | sha256sum -c - >&2) ||
+      { echo "== Blender $version 的 sha256 校验没通过，删掉下载的文件" >&2; rm -f "$cache/$tarball"; return 1; }
+    tar -xf "$cache/$tarball" -C "$cache" ||
+      { echo "== 解压 Blender $version 失败" >&2; rm -rf "$cache/$tarball" "$cache/blender-$version-linux-x64"; return 1; }
     rm -f "$cache/$tarball"
   fi
   local missing

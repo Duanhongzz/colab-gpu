@@ -34,7 +34,8 @@ DRIVE = os.environ.get('COLAB_GPU_DRIVE', 'https://www.googleapis.com').rstrip('
 REMOTE_ROOT = os.environ.get('COLAB_GPU_REMOTE_ROOT', '/content/claude-jobs')
 PREFIX = 'claude-'
 HERE = Path(__file__).resolve().parent
-CHUNK = 32 << 20          # bytes of file data per upload request (the runtime takes < 50 MB)
+CHUNK = 8 << 20           # bytes of file data per upload request: ~40 s at the measured 0.2 MB/s
+MAX_GRACE_MINUTES = 45    # the heartbeat token must outlive the grace period, and Google's last 60 minutes
 GRPC = {3: 'INVALID_ARGUMENT', 4: 'DEADLINE_EXCEEDED', 5: 'NOT_FOUND', 6: 'ALREADY_EXISTS',
         7: 'PERMISSION_DENIED', 8: 'RESOURCE_EXHAUSTED', 9: 'FAILED_PRECONDITION', 13: 'INTERNAL',
         14: 'UNAVAILABLE', 16: 'UNAUTHENTICATED'}
@@ -140,8 +141,9 @@ class Auth:
         self.quota = self.cred['COLAB_QUOTA_PROJECT']
         self.access, self.expiry, self.scopes = '', 0.0, []
 
-    def token(self):
-        if self.access and time.time() < self.expiry - 300:
+    def token(self, min_valid=300):
+        """An access token that stays valid for at least `min_valid` more seconds."""
+        if self.access and time.time() < self.expiry - min_valid:
             return self.access
         form = urllib.parse.urlencode({
             'grant_type': 'refresh_token', 'client_id': self.cred['COLAB_CLIENT_ID'],
@@ -260,12 +262,14 @@ class Runtime:
         self.expires = parse_time(info['expireTime'])
         self.spec = rt.get('runtimeSpec', {})
 
-    def _call(self, method, route, path, body=None, headers=None, timeout=300):
+    def _call(self, method, route, path, body=None, headers=None, timeout=300, query=None, retries=4):
         if time.time() > self.expires - 600:
             self.refresh()
         h = {'X-Colab-Runtime-Proxy-Token': self.token, **(headers or {})}
         url = f'{self.url}/{route}/{urllib.parse.quote(path.lstrip("/"), safe="/")}'
-        status, rh, raw = http(method, url, h, body, timeout=timeout)
+        if query:
+            url += '?' + urllib.parse.urlencode(query)
+        status, rh, raw = http(method, url, h, body, timeout=timeout, retries=retries)
         if status == 404 and not self.colab.exists(self.name):
             raise Gone('实例已经不在了（被 Colab 收回或被删掉）。')
         return status, rh, raw
@@ -278,15 +282,36 @@ class Runtime:
             if status >= 400:
                 raise Fail(f'在实例上建目录 /{cur} 失败：{status} {raw[:200]!r}')
 
-    def put(self, path, data):
+    def put(self, path, data, tries=4):
+        """Write a file on the runtime, in CHUNK pieces, and check its size there.
+
+        Chunk 1 overwrites and later chunks append, so a chunk is never resent on its own: a retry
+        after a lost response would append it twice. Any failure starts the whole file again.
+        """
         pieces = [data[i:i + CHUNK] for i in range(0, len(data), CHUNK)] or [b'']
-        for n, piece in enumerate(pieces, 1):
-            model = {'type': 'file', 'format': 'base64', 'content': base64.b64encode(piece).decode()}
-            if len(pieces) > 1:
-                model['chunk'] = -1 if n == len(pieces) else n
-            status, _, raw = self._call('PUT', 'api/contents', path, model)
-            if status >= 400:
-                raise Fail(f'上传 {path} 失败：{status} {raw[:200]!r}')
+        for attempt in range(tries):
+            if attempt:
+                time.sleep(2 ** attempt)
+            try:
+                for n, piece in enumerate(pieces, 1):
+                    model = {'type': 'file', 'format': 'base64', 'content': base64.b64encode(piece).decode()}
+                    if len(pieces) > 1:
+                        model['chunk'] = -1 if n == len(pieces) else n
+                    status, _, raw = self._call('PUT', 'api/contents', path, model, retries=0)
+                    if status >= 400:
+                        raise Fail(f'{status} {raw[:200]!r}')
+                status, _, raw = self._call('GET', 'api/contents', path, query={'content': '0'})
+                size = json.loads(raw).get('size') if status == 200 else None
+                if status != 200 or size not in (None, len(data)):
+                    raise Fail(f'实例上的大小不对（{size} 字节，应为 {len(data)}）' if status == 200
+                               else f'查大小失败：{status}')
+                return
+            except Gone:
+                raise
+            except (Fail, ValueError) as e:
+                log(f'上传 {posixpath.basename(path)} 第 {attempt + 1} 次失败：{e}' +
+                    ('，整个文件重传。' if attempt + 1 < tries else ''))
+        raise Fail(f'上传 {path} 失败，试了 {tries} 次。')
 
     def read(self, path, start=0):
         """Bytes of a file from `start`; None if it does not exist (yet)."""
@@ -444,6 +469,9 @@ def cmd_run(a):
         raise Fail('要给 --script 或 --cmd。')
     if not 0 < a.max_minutes <= 690:
         raise Fail('--max-minutes 要在 0 到 690 之间（Colab 单个实例最多 12 小时）。')
+    if not 0 < a.grace_minutes <= MAX_GRACE_MINUTES:
+        raise Fail(f'--grace-minutes 要在 0 到 {MAX_GRACE_MINUTES} 之间：实例自删用的访问令牌只有 1 小时有效，'
+                   '宽限期再长就可能在令牌过期后才动手。')
     if a.max_minutes > 110:
         log('提醒：超过 110 分钟的任务撑不过 Claude 后台命令的 2 小时上限，建议按帧段拆开跑。')
     uploads = [item for spec in a.put for item in local_files(spec)]
@@ -498,8 +526,11 @@ def cmd_run(a):
             rt.put(f'{job}/agent.py', (HERE / 'remote_agent.py').read_bytes())
 
             def heartbeat():
+                # The agent may need this token up to `grace` seconds after the last heartbeat, then a few
+                # minutes of retries: hand over one that lives that long.
                 rt.put(f'{job}/ctl/token.json', json.dumps({
-                    'api': API, 'access_token': auth.token(), 'quota_project': auth.quota}).encode())
+                    'api': API, 'access_token': auth.token(min_valid=grace + 300),
+                    'quota_project': auth.quota}).encode())
                 rt.put(f'{job}/ctl/heartbeat', str(time.time()).encode())
 
             heartbeat()
@@ -709,7 +740,7 @@ def main(argv=None):
     r.add_argument('--get', action='append', metavar='GLOB', help='只取回 out/ 下匹配的文件，可多次（默认全取）')
     r.add_argument('--to', help='产物存到哪（默认 /mnt/project-files/renders/<时间>-<任务名>/）')
     r.add_argument('--max-minutes', type=float, default=100, help='任务最长分钟数，到点杀掉（默认 100）')
-    r.add_argument('--grace-minutes', type=float, default=10, help='收不到心跳多久后实例自毁（默认 10）')
+    r.add_argument('--grace-minutes', type=float, default=10, help=f'收不到心跳多久后实例自毁（默认 10，最多 {MAX_GRACE_MINUTES}）')
     r.add_argument('--max-download-mb', type=float, default=3000)
     r.add_argument('--drive', action='store_true', help='产物另传一份到 Google Drive「Claude 渲染」文件夹')
     r.add_argument('--no-sweep', action='store_true', help='开始前不清理过期遗留实例')

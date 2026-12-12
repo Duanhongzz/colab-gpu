@@ -34,6 +34,10 @@ class State:
         self.deleted_by = {}    # name -> 'agent' | 'driver'
         self.ops = {}
         self.lock = threading.Lock()
+        self.token_requests = 0     # calls to the token endpoint
+        self.reject_tokens = False  # True: the API answers 401 to every access token, as after expiry
+        self.drop_chunk = None      # a chunk number: write it, then hang up without answering, once
+        self.dropped = 0
 
 
 def make_handler(state, base):
@@ -59,7 +63,7 @@ def make_handler(state, base):
             return self.rfile.read(n) if n else b''
 
         def authed(self):
-            if self.headers.get('authorization') != 'Bearer mock-access':
+            if state.reject_tokens or self.headers.get('authorization') != 'Bearer mock-access':
                 self.err(401, 'UNAUTHENTICATED', 'bad token')
                 return False
             return True
@@ -82,6 +86,8 @@ def make_handler(state, base):
             path, q = u.path, parse_qs(u.query)
             if path == '/token' and method == 'POST':
                 form = parse_qs(self.body().decode())
+                with state.lock:
+                    state.token_requests += 1
                 if form.get('client_secret') != ['GOCSPX-secret']:
                     return self.send(401, {'error': 'invalid_client', 'error_description': 'The provided client secret is invalid.'})
                 if form.get('refresh_token') != ['good-refresh']:
@@ -200,6 +206,12 @@ def make_handler(state, base):
                 chunk = model.get('chunk')
                 with open(real, 'ab' if chunk not in (None, 1) else 'wb') as f:
                     f.write(data)
+                with state.lock:
+                    drop = chunk is not None and chunk == state.drop_chunk and not state.dropped
+                    state.dropped += drop
+                if drop:  # the write landed but the answer is lost, like a timeout on a slow upload
+                    self.close_connection = True
+                    return
                 return self.send(201, {'path': rel, 'type': 'file'})
             if route == 'api/contents' and method == 'GET':
                 if os.path.isdir(real):
