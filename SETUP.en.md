@@ -123,6 +123,8 @@ The client ID is `COLAB_CLIENT_ID` and the client secret is `COLAB_CLIENT_SECRET
    COLAB_QUOTA_PROJECT=Project ID from step 1
    ```
 
+   Two optional variables are not secret; add them if you need them: `COLAB_MAX_CU` (the most compute units one job may spend, default 50; within it the agent runs jobs without asking you) and `COLAB_CU_RATES` (overrides the built-in cost estimates). See the [README](README.en.md#environment-variables-the-person-fills-them-in-the-cloud-environment-the-agent-reads-them-and-never-prints-them).
+
 3. Add this line to the setup script, so every session installs the code to `/opt/colab-gpu` when it starts:
 
    ```bash

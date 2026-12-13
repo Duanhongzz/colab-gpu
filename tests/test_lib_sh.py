@@ -46,6 +46,9 @@ class BlenderBin(unittest.TestCase):
         (bin_dir / 'curl').chmod(0o755)
         (bin_dir / 'ldd').write_text('#!/bin/sh\nexit 0\n')  # nothing missing
         (bin_dir / 'ldd').chmod(0o755)
+        self.nvidia_smi = bin_dir / 'nvidia-smi'
+        self.nvidia_smi.write_text('#!/bin/sh\necho "NVIDIA L4, 23034 MiB, 580.82.07"\n')
+        self.nvidia_smi.chmod(0o755)
         tarball = self.root / TARBALL
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode='w:xz') as tar:
@@ -107,7 +110,39 @@ class BlenderBin(unittest.TestCase):
         p = self.blender_job()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         ran = (self.root / 'job' / 'out' / 'blender-ran').read_text()
-        self.assertEqual(ran.strip(), f'-b scene.blend -o {self.root / "job" / "out"}/f')
+        job = self.root / 'job'
+        self.assertEqual(ran.strip(), f'-b -P {job}/gpu_setup.py scene.blend -o {job / "out"}/f')
+
+    def test_blender_job_refuses_a_runtime_without_gpu(self):
+        self.nvidia_smi.unlink()
+        p = self.blender_job()
+        self.assertEqual(p.returncode, 12, p.stdout + p.stderr)
+        self.assertIn('ALLOW_CPU=1', p.stderr)
+        self.assertFalse((self.root / 'job' / 'out' / 'blender-ran').exists(), 'Blender ran on CPU')
+
+    def test_gpu_script_stops_blender_without_gpu(self):
+        # No Blender here: run the generated script against a stub bpy with no CUDA/OptiX devices.
+        script = subprocess.run(['bash', '-c', 'source "$LIB/lib.sh"; gpu_setup_py'], env=self.env,
+                                capture_output=True, text=True, timeout=30).stdout.strip()
+        stub = self.root / 'stub'
+        stub.mkdir()
+        (stub / 'bpy.py').write_text(
+            'import types\n'
+            'class Prefs:\n    devices = []\n    compute_device_type = "NONE"\n    def get_devices(self): pass\n'
+            'context = types.SimpleNamespace(preferences=types.SimpleNamespace(addons={'
+            '"cycles": types.SimpleNamespace(preferences=Prefs())}))\n'
+            'class _H(list): pass\n'
+            'def persistent(f): return f\n'
+            'app = types.SimpleNamespace(handlers=types.SimpleNamespace(persistent=persistent, load_post=_H(), '
+            'render_pre=_H(), render_init=_H()))\n'
+            'data = types.SimpleNamespace(scenes=[])\n')
+        env = dict(self.env, PYTHONPATH=str(stub))
+        p = subprocess.run(['python3', script], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 12, p.stdout + p.stderr)
+        self.assertIn('ALLOW_CPU=1', p.stderr)
+        p = subprocess.run(['python3', script], env=dict(env, ALLOW_CPU='1'), capture_output=True, text=True,
+                           timeout=30)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
 
 if __name__ == '__main__':

@@ -121,6 +121,8 @@ python3 /opt/colab-gpu/colab_gpu.py doctor --setup
    COLAB_QUOTA_PROJECT=第 1 步的 Project ID
    ```
 
+   另外两个可选的变量不是机密，按需加：`COLAB_MAX_CU`（一个任务最多花多少计算单元，默认 50，上限以内代理不用问你就跑）和 `COLAB_CU_RATES`（改内置的扣费估算）。详见 [README](README.md#环境变量人在云端环境里填代理只读不打印)。
+
 3. 在开机脚本（Setup script）里加一行，每个会话启动时把代码装到 `/opt/colab-gpu`：
 
    ```bash

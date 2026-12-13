@@ -38,6 +38,7 @@ class State:
         self.reject_tokens = False  # True: the API answers 401 to every access token, as after expiry
         self.drop_chunk = None      # a chunk number: write it, then hang up without answering, once
         self.dropped = 0
+        self.reject_unassign = False  # True: the runtime's own unassign service refuses, as if it were missing
         # One-time setup (SETUP.md), for doctor --setup:
         self.client_id = '1-id.apps.googleusercontent.com'  # other client IDs get invalid_client
         self.scope = ('https://www.googleapis.com/auth/colaboratory '
@@ -125,6 +126,17 @@ def make_handler(state, base):
                                        'scope': state.scope})
             if path.startswith('/rt/'):
                 return self.runtime_files(method, path, q)
+            if path.startswith('/tbe/') and method == 'POST':
+                # The runtime's own management service (TBE_RUNTIME_ADDR): unassign needs no token.
+                rid = path.split('/')[2]
+                self.body()
+                with state.lock:
+                    if state.reject_unassign:
+                        return self.send(503, raw=b'unavailable', ctype='text/plain')
+                    if state.runtimes.pop('runtimes/' + rid, None) is not None:
+                        state.deleted.append('runtimes/' + rid)
+                        state.deleted_by['runtimes/' + rid] = 'unassign'
+                return self.send(200, raw=b'', ctype='text/plain')
             if not self.authed():
                 return
             if self.refused('drive' if path.startswith('/drive/') else 'colab'):
@@ -195,7 +207,9 @@ def make_handler(state, base):
             if not alive:
                 return self.send(200, {'jsonrpc': '2.0', 'id': msg['id'], 'result': {
                     'content': [{'type': 'text', 'text': 'NOT_FOUND'}], 'isError': True}})
-            p = subprocess.run([sys.executable, '-c', args['code']], capture_output=True, text=True, timeout=60)
+            env = dict(os.environ, TBE_RUNTIME_ADDR=f'{base[len("http://"):]}/tbe/{target.split("/")[1]}')
+            p = subprocess.run([sys.executable, '-c', args['code']], capture_output=True, text=True, timeout=60,
+                               env=env)
             out = {'stdout': p.stdout, 'stderr': p.stderr}
             self.send(200, {'jsonrpc': '2.0', 'id': msg['id'], 'result': {
                 'content': [{'type': 'text', 'text': json.dumps(out)}], 'structuredContent': out, 'isError': False}})
@@ -252,7 +266,9 @@ def make_handler(state, base):
                         full = os.path.join(real, n)
                         items.append({'name': n, 'path': os.path.join(rel, n),
                                       'type': 'directory' if os.path.isdir(full) else 'file',
-                                      'size': None if os.path.isdir(full) else os.path.getsize(full)})
+                                      'size': None if os.path.isdir(full) else os.path.getsize(full),
+                                      'last_modified': datetime.fromtimestamp(os.path.getmtime(full), timezone.utc)
+                                      .isoformat().replace('+00:00', 'Z')})
                     return self.send(200, {'type': 'directory', 'path': rel, 'content': items})
                 if os.path.isfile(real):
                     return self.send(200, {'type': 'file', 'path': rel, 'size': os.path.getsize(real)})

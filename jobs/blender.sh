@@ -11,9 +11,18 @@
 #       --script $G/jobs/blender.sh -- \
 #       --factory-startup --python-exit-code 11 -P my-film/render.py -- --film --out {OUT}/frames ...
 #
-# Env: BLENDER_VERSION (default 5.1.2); ENCODE=<pattern under OUT>:<fps>:<name.mp4> cuts a video afterwards.
+# The GPU script always runs first ({GPU} is still accepted): Blender exits with 12 instead of rendering
+# on the CPU, unless ALLOW_CPU=1. Frames already in {OUT} are skipped unless BLENDER_OVERWRITE=1.
+# With colab_gpu.py --frames, put -s {START} -e {END} before -a.
+#
+# Env: BLENDER_VERSION (default 5.1.2); ENCODE=<pattern under OUT>:<fps>:<name.mp4> cuts a video afterwards
+# (not per frame segment: with --frames, encode once all frames are home).
 set -euo pipefail
 source "$LIB/lib.sh"
+if ! command -v nvidia-smi >/dev/null && [ "${ALLOW_CPU:-}" != 1 ]; then
+  echo "== 错误：这台实例没有 NVIDIA GPU（是不是开成了 CPU 规格？）。确实要用 CPU，加 --env ALLOW_CPU=1。" >&2
+  exit 12
+fi
 BIN=$(blender_bin) || exit 1
 GPU=$(gpu_setup_py)
 args=()
@@ -24,9 +33,11 @@ done
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null || echo "（没有 NVIDIA GPU）"
 cd "$IN"
 start=$(date +%s)
-"$BIN" -b "${args[@]}"
+"$BIN" -b -P "$GPU" "${args[@]}"
 echo "== Blender 用时 $(( $(date +%s) - start )) 秒"
-if [ -n "${ENCODE:-}" ]; then
+if [ -n "${ENCODE:-}" ] && [ -n "${FRAME_START:-}" ]; then
+  echo "== 按帧段渲染时不在这里合成视频：帧都取回后再合成（ENCODE 跳过）"
+elif [ -n "${ENCODE:-}" ]; then
   IFS=: read -r pattern fps name <<<"$ENCODE"
   encode_frames "$OUT/$pattern" "$fps" "$OUT/$name"
 fi
