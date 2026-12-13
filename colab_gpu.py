@@ -23,6 +23,7 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import signal
 import sys
 import tarfile
@@ -49,6 +50,7 @@ DRIVE_HOME = 'colab-gpu'  # Drive folder: tmp/ for staged --put files, cache/ fo
 DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file'
 FOLDER_MIME = 'application/vnd.google-apps.folder'
 CHUNK = 8 << 20           # bytes of file data per upload request: ~40 s at the measured 0.2 MB/s
+BUNDLE_FILES = 8          # fetching this many files or more: tar them on the runtime and fetch one file
 KEEPALIVE_SECONDS = 240   # how often run/wait run code on the runtime over MCP: Colab reclaims it ~25 minutes
 IDLE_RECLAIM_MINUTES = 20  # after code last ran through Colab (21-26 measured); this leaves a margin
 MAX_GRACE_MINUTES = 45    # the heartbeat token must outlive the grace period, and Google's last 60 minutes
@@ -439,6 +441,11 @@ class Runtime:
             raise Fail(f'读 {path} 失败：{e.code}')
         except (urllib.error.URLError, ConnectionError, TimeoutError, OSError, HTTPException) as e:
             raise Fail(f'读 {path} 断了：{type(e).__name__}: {e}')
+
+    def remove(self, path):
+        status, _, raw = self._call('DELETE', 'api/contents', path)
+        if status >= 400 and status != 404:
+            raise Fail(f'删 {path} 失败：{status} {raw[:200]!r}')
 
     def walk(self, path):
         """(path, size, modified epoch or None) of every file under `path`."""
@@ -901,6 +908,8 @@ class Attachment:
         deadline = time.time() + 90
         complete = True
         with self.keepalive():
+            if len(new) >= self.a.bundle_files > 0 and not rescue:
+                new = self.bundle(new)
             for p, rel, size in new:
                 if rescue and time.time() > deadline:
                     log('抢救时间到，剩下的不取了。')
@@ -929,6 +938,69 @@ class Attachment:
             partial = [f for s in running for f in on_disk if s['start'] <= f <= s['end']]
             if partial:
                 on_disk[max(partial)].unlink()
+
+    def bundle(self, files):
+        """Many files to bring home: each costs a request (about 1 s each, measured 2026-12-13 on L4:
+        200 files of 50 KB took 3 minutes, one 100 MB file 8 s; 433 frames once took over 2 minutes and
+        the runtime went mid-way). So tar them on the runtime, fetch the one archive, unpack it here.
+        Returns the files still to fetch one by one: none, or all of them if bundling failed."""
+        job = '/' + self.job.lstrip('/')
+        tag = uuid.uuid4().hex[:8]
+        listing, tar = f'{job}/ctl/bundle-{tag}.list', f'{job}/ctl/bundle-{tag}.tar'
+        total = sum(size for *_, size in files)
+        try:
+            self.rt.put(listing, b'\0'.join(rel.encode() for _, rel, _ in files))
+            code = ('import os, subprocess\n'
+                    f'r = subprocess.run(["tar", "-cf", {tar + ".part"!r}, "--null", "-T", {listing!r}], '
+                    f'cwd={job + "/out"!r}, capture_output=True, text=True)\n'
+                    # 1: a file changed while it was read (a frame still being written); its copy in the
+                    # archive is cut to the size tar first saw, and a later round fetches it again.
+                    'ok = r.returncode in (0, 1)\n'
+                    f'os.replace({tar + ".part"!r}, {tar!r}) if ok else None\n'
+                    f'print("BUNDLE_RC", 0 if ok else r.returncode, os.path.getsize({tar!r}) if ok else -1)\n'
+                    'print(r.stderr[-800:])\n')
+            result = json.dumps(self.colab.mcp('execute_code', {'runtime': self.config['runtime'], 'code': code},
+                                               timeout=600), ensure_ascii=False)
+            m = re.search(r'BUNDLE_RC 0 (\d+)', result)
+            if not m:
+                raise Fail('打包失败：' + result[-500:])
+            local = self.out_dir / f'.bundle-{tag}.tar'
+            started = time.time()
+            self.rt.download(tar.lstrip('/'), local, int(m.group(1)))
+            log(f'{len(files)} 个文件（{total / 1e6:.1f} MB）在实例上打成一个包取回，用时 {time.time() - started:.0f} 秒。')
+            self.unpack(local, {rel for _, rel, _ in files})
+        except Gone:
+            raise
+        except Fail as e:
+            log(f'打包取回没成（{e}），改为逐个文件取回。')
+            return files
+        finally:
+            for path in (listing, tar):
+                with contextlib.suppress(Exception):
+                    self.rt.remove(path.lstrip('/'))
+        return []
+
+    def unpack(self, local, expected):
+        """Put the files of a bundle in place: only the ones asked for, each written whole then renamed."""
+        try:
+            with tarfile.open(local) as tar:
+                members = [m for m in tar.getmembers() if m.isfile()]
+                if {m.name for m in members} != expected:
+                    raise Fail(f'包里的文件跟要取的对不上（{len(members)} 个，应为 {len(expected)} 个）')
+                for m in members:
+                    dest = self.out_dir / m.name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    part = dest.with_name(dest.name + '.part')
+                    with tar.extractfile(m) as src, open(part, 'wb') as out:
+                        shutil.copyfileobj(src, out)
+                    part.replace(dest)
+                    if str(dest) not in self.fetched:
+                        self.fetched.append(str(dest))
+        except (tarfile.TarError, OSError) as e:
+            raise Fail(f'解包失败：{e}')
+        finally:
+            with contextlib.suppress(OSError):
+                local.unlink()
 
     def shrink(self, files):
         """Too much to bring home: encode the biggest folder of image frames into an H.264 video on the
@@ -2092,6 +2164,7 @@ def main(argv=None):
         r.add_argument('--report', type=float, default=60, help=argparse.SUPPRESS)
         r.add_argument('--tick', type=float, default=10, help=argparse.SUPPRESS)
         r.add_argument('--keepalive', type=float, default=KEEPALIVE_SECONDS, help=argparse.SUPPRESS)
+        r.add_argument('--bundle-files', type=int, default=BUNDLE_FILES, help=argparse.SUPPRESS)
         r.add_argument('--stall-seconds', type=float, default=150, help=argparse.SUPPRESS)
         r.add_argument('args', nargs=argparse.REMAINDER, help='-- 之后：传给 --script 的参数')
 
@@ -2112,6 +2185,7 @@ def main(argv=None):
     w.add_argument('--report', type=float, default=60, help=argparse.SUPPRESS)
     w.add_argument('--tick', type=float, default=10, help=argparse.SUPPRESS)
     w.add_argument('--stall-seconds', type=float, default=150, help=argparse.SUPPRESS)
+    w.add_argument('--bundle-files', type=int, default=BUNDLE_FILES, help=argparse.SUPPRESS)
     c = sub.add_parser('cancel', help='不要这个任务了：马上删掉它的实例')
     c.add_argument('job', help='任务名（SUMMARY 里的 job）：必须写，免得删掉别的会话的任务')
     a = p.parse_args(argv)

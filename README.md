@@ -63,7 +63,7 @@ python3 $G/colab_gpu.py ls [--json]  # 列出账号下的实例和任务进度�
 python3 $G/colab_gpu.py sweep       # 删掉本工具遗留的过期实例
 ```
 
-`run` 的流程：清理过期遗留实例 → 超过 5 MB 的 `--put` 先传到 Google Drive（这时还没开实例，不扣单元）→ 按 `--gpu` 顺序申请（拿不到就换下一个；都拿不到就退避重试，最多 `--wait-gpu 30` 分钟）→ 上传其余 `--put` 的文件到实例的 `$IN`，`jobs/` 下的辅助脚本到 `$LIB` → 在实例上后台启动任务（先从 Drive 把大文件拉进 `$IN`） → 每 15 秒看一次进度、每分钟发一次心跳、每 4 分钟经 MCP 在实例上跑一次 `pass`（免得 Colab 当实例空闲收回） → 取回 `$OUT` 下的文件 → 销毁实例并确认已删 → 删掉 Drive 上的临时文件（脱离模式下由 `wait` 在任务结束时删）。最后一行 `SUMMARY {...}` 是给代理读的结果：`state` 为 `done` 就成了；`cleanup` 里每个实例都应为 `deleted`；`next` 写着下一步该跑的命令（如果有）；`state` 为 `running` 时 `reclaim_after` 是 Colab 大约从几点起会把没人跟着的实例收回；`ask_human` 为 `true` 才需要找人；出了问题时 `kind` 用一个词说是哪一类。`run`、`estimate`、`wait` 不论出什么错（连凭据缺失、参数不对、程序自己的异常也算），最后一行都是 `SUMMARY`。
+`run` 的流程：清理过期遗留实例 → 超过 5 MB 的 `--put` 先传到 Google Drive（这时还没开实例，不扣单元）→ 按 `--gpu` 顺序申请（拿不到就换下一个；都拿不到就退避重试，最多 `--wait-gpu 30` 分钟）→ 上传其余 `--put` 的文件到实例的 `$IN`，`jobs/` 下的辅助脚本到 `$LIB` → 在实例上后台启动任务（先从 Drive 把大文件拉进 `$IN`） → 每 15 秒看一次进度、每分钟发一次心跳、每 4 分钟经 MCP 在实例上跑一次 `pass`（免得 Colab 当实例空闲收回） → 取回 `$OUT` 下的文件（一次要取 8 个以上时，先在实例上打成一个 tar，取回后在本地解开）→ 销毁实例并确认已删 → 删掉 Drive 上的临时文件（脱离模式下由 `wait` 在任务结束时删）。最后一行 `SUMMARY {...}` 是给代理读的结果：`state` 为 `done` 就成了；`cleanup` 里每个实例都应为 `deleted`；`next` 写着下一步该跑的命令（如果有）；`state` 为 `running` 时 `reclaim_after` 是 Colab 大约从几点起会把没人跟着的实例收回；`ask_human` 为 `true` 才需要找人；出了问题时 `kind` 用一个词说是哪一类。`run`、`estimate`、`wait` 不论出什么错（连凭据缺失、参数不对、程序自己的异常也算），最后一行都是 `SUMMARY`。
 
 `SUMMARY` 的 `kind`：`credentials` 凭据缺失或失效（`ask_human` 为真）；`unconfirmed` 没确认实例已删（`ask_human` 为真，`next` 是 `cancel` 加 `ls`）；`budget` 预算不够；`no_gpu` 拿不到卡；`job_failed` 任务自己报错或超时；`already_running` 这个任务已有实例在跑（`next` 是 `wait`）；`usage` 参数写错；`infra` 网络、实例或工具自己的问题。时间（`kept_until`、`ls` 的截止时间）都是带时区的 ISO 8601，如 `2026-12-13T16:30+08:00`。
 
@@ -78,7 +78,8 @@ python3 $G/colab_gpu.py sweep       # 删掉本工具遗留的过期实例
 直接往实例传文件很慢（实测约 0.2 MB/秒），往 Google Drive 传很快（实测约 16 MB/秒），实例从 Drive 拉也很快。所以只要令牌有 `drive.file` 授权、项目启用了 Drive API，就自动这样做，不用加参数：
 
 - **大文件绕道 Drive**：`--put` 的一项（文件，或整个目录的总大小）超过 5 MB，就在开实例之前用断点续传传到 Drive 的 `colab-gpu/tmp/` 下（目录先打成一个 tar），核对 Drive 算出的 sha256。实例开好后，任务开始前从 Drive 拉进 `$IN`（用心跳送来的短期访问令牌），再核对一遍大小和 sha256，所以 `$IN` 里看到的跟直传一样。任务结束（不论成败）就删掉这批临时文件（脱离模式下由 `wait` 在任务结束时删）；调度脚本被强杀留下的，下次 `run` 或 `sweep` 按名字里的截止时间清掉。拉取失败时任务以退出码 97 结束，`job.log` 里有原因，可以加 `--drive-put-mb 0` 改走直传重跑。
-- **冷启动缓存**：`blender_bin` 先找 Drive `colab-gpu/cache/` 里的 Blender 压缩包，照样按 blender.org 公布的 sha256 校验，对不上的不用；`optix_denoiser_weights` 先找按驱动版本命名的 `nvoptix-<版本>.bin`，省掉约 400 MB 的驱动下载；`cjk_fonts` 装中文字体（`fonts-noto-cjk`、`fonts-wqy-zenhei`），先找缓存里的字体包。缓存里没有就照旧从公开地址下载或 `apt-get`，再由实例在后台存一份进 Drive，所以第一次跑和原来一样，之后的开机都快。缓存大约占 600 MB Drive 空间（Blender 5.1.2 压缩包 396 MB、nvoptix.bin 61 MB、字体包 110 MB），换 Blender 版本或驱动版本会多存一份；要清就直接在 Drive 里删 `colab-gpu/cache/` 下的文件，下次会自动重建。
+- **冷启动缓存**：`blender_bin` 先找 Drive `colab-gpu/cache/` 里的 Blender 压缩包，照样按 blender.org 公布的 sha256 校验，对不上的不用；`optix_denoiser_weights` 先找按驱动版本命名的 `nvoptix-<版本>.bin`，省掉约 400 MB 的驱动下载；`cjk_fonts` 装中文字体（`fonts-noto-cjk`、`fonts-wqy-zenhei`），先找缓存里的字体包。缓存里没有就照旧从公开地址下载或 `apt-get`，再由实例在后台存一份进 Drive，所以第一次跑和原来一样，之后的开机都快。缓存大约占 600 MB Drive 空间（Blender 5.1.2 压缩包 396 MB、nvoptix.bin 61 MB、字体包 110 MB），换 Blender 版本或驱动版本会多存一份；着色器缓存视场景大小另占几十到几百 MB。要清就直接在 Drive 里删 `colab-gpu/cache/` 下的文件，下次会自动重建。
+- **着色器缓存**：EEVEE 第一次用一个材质时要经显卡驱动编译着色器，完整场景在 L4 上约 7 分钟、T4 上约 13 分钟，以前每开一台新实例都要重来一遍。驱动会把编译好的着色器存在磁盘上，`jobs/blender.sh` 在 Blender 启动前从 Drive 取回上次存的那份（按显卡型号、驱动版本、Blender 版本分开，如 `nv-glcache-L4-580.82.07-blender-5.1.2.tar`），渲完后如果多了 1 MB 以上就存回去（替换旧的那份，超过 2 GB 不存）。2026-12-13 在 L4 上实测：120 个不同材质的场景冷启动 78 秒，命中缓存 3 秒；打包解开后一样命中。`NV_SHADER_CACHE=0` 关掉；自己的脚本不用 `blender.sh` 时，在 Blender 前后调 `shader_cache_on`、`shader_cache_save`。
 - **Drive 不可用就退回老路**：没授权 `drive.file`、没启用 Drive API、Drive 出错，都会在日志里提醒一句，然后大文件直传实例（按 8 MB 一块分段发，任何一块出错就整个文件重传，最多 4 次，传完核对大小），实例照旧从公开地址下载。任务照常跑完，不用来问人。
 
 `drive.file` 授权只能看到本工具自己建的文件，碰不到 Drive 里别的东西。`doctor` 会报告 Drive 是否可用和缓存里有什么。取回成品走实例自己的文件接口，本来就快。
@@ -123,11 +124,11 @@ python3 $G/colab_gpu.py run --name film --gpu L4,T4 --put tools/my-film:my-film 
   --get 'frames/*'
 ```
 
-`jobs/blender.sh` 总是先跑一个 GPU 设置脚本（`{GPU}` 占位符仍可用）：打开 OptiX，没有就 CUDA，并让之后新建或载入的每个场景都用 GPU 渲（`--factory-startup`、脚本建的场景也算），日志里有 `GPU_RENDER 场景 CYCLES GPU OPTIX`。找不到 GPU 时 Blender 以退出码 12 停下，不会悄悄用 CPU 渲；确实要用 CPU，加 `--env ALLOW_CPU=1`。`$OUT` 里已有的帧不重渲（同一段重试时有用），要覆盖加 `--env BLENDER_OVERWRITE=1`。
+`jobs/blender.sh` 总是先跑一个 GPU 设置脚本（`{GPU}` 占位符仍可用）：打开 OptiX，没有就 CUDA，并让之后新建或载入的每个场景都用 GPU 渲（`--factory-startup`、脚本建的场景也算），日志里有 `GPU_RENDER 场景 CYCLES GPU OPTIX`。EEVEE 和 Workbench 走 OpenGL：Colab 的镜像只给 EGL 登记了 Mesa，无头 Blender 会落到 CPU 软渲染（llvmpipe，1080p 一帧要 2–4 分钟），所以 `blender_bin` 会写一个 `/usr/share/glvnd/egl_vendor.d/10_nvidia.json` 指向驱动的 `libEGL_nvidia.so.0`，日志里看到 `GPU_RENDERER NVIDIA Corporation | NVIDIA L4/PCIe/SSE2` 就对了。找不到 GPU（没有 OptiX/CUDA，或 EEVEE 渲完第一帧发现还在 llvmpipe 上）时 Blender 以退出码 12 停下，不会悄悄用 CPU 渲；确实要用 CPU，加 `--env ALLOW_CPU=1`。`$OUT` 里已有的帧不重渲（同一段重试时有用），要覆盖加 `--env BLENDER_OVERWRITE=1`。
 
 剪辑或合成：素材和脚本传上去，用 `--cmd` 或自己的任务脚本跑。任务脚本里 `source "$LIB/lib.sh"` 之后，`video_encoder` 会在 NVENC 和 x264 之间自动选，`encode_frames <图片规则> <帧率> <输出.mp4>` 把帧合成网页可用的 H.264。
 
-任务脚本能用的变量：`$JOB`（任务目录）、`$IN`、`$OUT`、`$LIB`，按帧段跑时还有 `$FRAME_START`、`$FRAME_END`。Blender 由 `blender_bin` 取官方版本并校验 sha256（默认 5.1.2，`BLENDER_VERSION` 可改）。`lib.sh` 里还有 `cjk_fonts`（中文字体）和 `drive_cache_get 名字 目标 [sha256]` / `drive_cache_put 名字 文件`，自己的任务也可以把大的公开下载存进 Drive 缓存。
+任务脚本能用的变量：`$JOB`（任务目录）、`$IN`、`$OUT`、`$LIB`，按帧段跑时还有 `$FRAME_START`、`$FRAME_END`。Blender 由 `blender_bin` 取官方版本并校验 sha256（默认 5.1.2，`BLENDER_VERSION` 可改）。`lib.sh` 里还有 `nvidia_egl`（让 EGL 用 NVIDIA 驱动，`blender_bin` 已调用）、`shader_cache_on` / `shader_cache_save`（着色器缓存）、`cjk_fonts`（中文字体）和 `drive_cache_get 名字 目标 [sha256]` / `drive_cache_put 名字 文件`，自己的任务也可以把大的公开下载存进 Drive 缓存。
 
 ## 遇到什么情况，代理怎么做
 
@@ -146,7 +147,7 @@ python3 $G/colab_gpu.py run --name film --gpu L4,T4 --put tools/my-film:my-film 
 | 报错“已经有实例在跑” | 这是同一个任务之前开的：按提示 `wait` 它。别的会话的任务（提醒“不要动它们”）不用管，也不要 `cancel`。 |
 | GPU 拿不到（`TOO_MANY_ACTIVE_RUNTIMES`、没空闲卡） | 工具自己换下一个、退避重试 30 分钟；还不行就过一阵再跑，或加 `T4`。 |
 | `state: failed` | 看产物目录的 `job.log`，改好任务再跑；按帧段跑的已完成帧不重渲。 |
-| Blender 退出码 12 / “找不到 OptiX/CUDA” | 开到了 CPU 规格或驱动有问题：换 `--gpu L4,T4` 重跑，不要加 `ALLOW_CPU=1` 去用 CPU 渲。 |
+| Blender 退出码 12 / “找不到 OptiX/CUDA” / “在用 CPU 软渲染（llvmpipe）” | 开到了 CPU 规格或驱动有问题：换 `--gpu L4,T4` 重跑，不要加 `ALLOW_CPU=1` 去用 CPU 渲。llvmpipe 那种先看 `job.log` 里 `blender_bin` 有没有说找不到 `libEGL_nvidia.so.0`。 |
 | 产物太大 | 工具自动在实例上合成视频带回；只要部分文件就用 `--get`。 |
 | 实例被 Colab 收回（`实例已经不在了`） | 按帧段跑的工具自动换一台接着渲（脱离模式下重跑同一条命令，只渲还缺的帧）；其他任务重跑一次。`run`、`wait` 跟着时工具自己保活（见上面“不让 Colab 当成空闲收回”），不要另写保活脚本；被收回多半是当时没有 `wait` 在跑。 |
 | `error`（实例无响应、网络断） | 有 `next` 就照着跑（脱离的任务是 `wait`）。没有 `next` 时：已抢救的产物在输出目录里；按帧段跑的任务直接再跑同一条命令。不按帧段跑的任务每次都用新的输出目录、预算从零算，重跑前先 `ls` 看看上次的实例还在不在。 |
@@ -167,16 +168,23 @@ Claude 云端的后台命令最长 2 小时、回合结束后会被停：跟随�
 - 传输：往实例直传约 0.2 MB/秒；从 Claude 云端会话往 Drive 传约 12–16 MB/秒，实例从 Drive 拉 30 MB 用 1.3 秒。
 - Drive 缓存（T4）：`blender_bin` 第一次 52 秒（下 Blender 和驱动包），有缓存后 41 秒（拉 Blender 4.7 秒、nvoptix.bin 3.1 秒，剩下大多是解 xz）；`cjk_fonts` 从 14 秒降到 4.5 秒。
 - 开机：L4 申请到就绪 5–38 秒。实例：12 核 CPU、52 GB 内存、`/content` 剩余 236 GB，驱动 580.82.07。
-- `jobs/probe.sh`：h264/hevc/av1_nvenc 都能用（10 秒 1080p 编码 1.3–1.5 秒，libx264 3.5 秒）；Cycles OptiX、CUDA 都正常；EEVEE 无头渲染能出图（首帧 36 秒，大半是着色器编译）。
+- `jobs/probe.sh`：h264/hevc/av1_nvenc 都能用（10 秒 1080p 编码 1.3–1.5 秒，libx264 3.5 秒）；Cycles OptiX、CUDA 都正常；EEVEE 无头渲染能出图（首帧 36 秒；当时其实落在 llvmpipe 上，见下面 2026-12-13 的实测）。
 - 一部程序化建模短片，1920 宽、32 采样：L4 每帧约 4.6 秒（含建场景首帧 13 秒）；同一帧在 Claude 云端 4 核 CPU 上 141 秒，快约 30 倍。
-- 选卡：渲染和编码默认 L4 再 T4。A100、H100 没有 NVENC 和光追核心，不要用来渲染。社区实测的扣费速率差别很大、还会浮动（T4 1.2–2、L4 1.7–4.8、A100 10.6–15 计算单元每小时），工具内置的估算取偏高的值。
+- 选卡：渲染和编码默认 L4 再 T4（L4 每帧的计算单元比 T4 少一半多，见下面 2026-12-13 的实测）。A100、H100 没有 NVENC 和光追核心，不要用来渲染。社区实测的扣费速率差别很大、还会浮动（T4 1.2–2、L4 1.7–4.8、A100 10.6–15 计算单元每小时），工具内置的估算取偏高的值。
 - 实例自删：任务进程向实例本机的 unassign 服务发一个 POST，3 秒内实例就从接口消失，不需要令牌。
 - 按帧段跑（程序化建模的小场景，640×360、64 采样，`--factory-startup`）：`estimate` 在 T4 上测得每帧 6.5 秒；`run --detach` 加 `wait` 在 L4 上把剩下 45 帧分 5 段渲完，日志里每段都是 `GPU_RENDER Scene CYCLES GPU OPTIX`，全部取回、实例删掉，共约 0.6 计算单元（估算）。
+
+## 实测（2026-12-13，一部 EEVEE 成片的使用报告和 L4 复测）
+
+- 一部 1440 帧、1080p、16 采样的 EEVEE 成片：L4 每帧约 3.7 秒、T4 约 13 秒；首段着色器编译 L4 约 7 分钟、T4 约 13 分钟（现在有着色器缓存，下一台实例不用再编）。同样 1440 帧 L4 约 1.5 小时、7 个计算单元，T4 约 5.2 小时、9.4 个计算单元：**L4 又快又省**。长动画先 `estimate`；`--gpu L4,T4` 拿不到 L4 时会用 T4，预计要跑一个多小时的动画可以先只给 `--gpu L4`（工具自己等最多 `--wait-gpu 30` 分钟），还拿不到再加 T4。
+- EGL：Colab 镜像的 `/usr/share/glvnd/egl_vendor.d/` 里只有 `50_mesa.json`，驱动库在 `/usr/lib64-nvidia/`，`ldconfig` 找不到 `libEGL_nvidia.so.0`。只补 `10_nvidia.json`（不设 `__EGL_VENDOR_LIBRARY_FILENAMES`）渲染器就从 `llvmpipe (LLVM 20.1.2)` 变成 `NVIDIA L4/PCIe/SSE2`。Blender 的 `gpu.platform` 在无头模式下渲完第一帧才可用，所以检查放在第一帧之后。
+- 着色器缓存：驱动只用已存在的缓存目录（`__GL_SHADER_DISK_CACHE_PATH` 指向不存在的目录时等于关掉缓存）。40 个材质冷启动 36.7 秒、命中 1.4 秒、关掉缓存 46.4 秒；120 个材质 78 秒对 3 秒；打包解开后照样命中。Blender 的 `--gpu-compilation-subprocesses 8` 没有明显差别（35.3 秒）。
+- 取回：实例文件接口每个文件约 1 秒开销（200 个 50 KB 的文件 3 分钟多），带宽本身约 12 MB/秒（100 MB 一个文件 8 秒）。所以一次取 8 个以上文件时先在实例上打成 tar（12 个文件含打包 6 秒）。
 
 ## 坑
 
 - Colab 挂了显卡驱动的库，但没有 `/usr/share/nvidia/nvoptix.bin`，用 OptiX 降噪会报 `Failed to create OptiX denoiser`。`lib.sh` 的 `blender_bin` 会先找 Drive 缓存，没有就按驱动版本从 download.nvidia.com 取官方驱动包，解出这个文件放好（约 400 MB 下载，实例上十几秒）并存进缓存。
-- 日志里的 `EGL Error (0x3009): EGL_BAD_MATCH` 无害。
+- 日志里的 `EGL Error (0x3009): EGL_BAD_MATCH` 本身无害，但它出现时 OpenGL 多半落在了 Mesa（llvmpipe）上：EEVEE 会以退出码 12 停下，看 `blender_bin` 的 EGL 提示。
 - Drive 中转、缓存和 `--drive` 都要在同一个 Google Cloud 项目里启用 Google Drive API（没启用时 Drive 返回 `SERVICE_DISABLED`：中转和缓存自动退回老路，`--drive` 跳过，产物仍在本地）。
 - 遵守 [Colab 条款](https://research.google.com/colaboratory/faq.html)：不在实例上开 SSH、Web 服务、隧道，不挖矿。
 
@@ -186,7 +194,7 @@ Claude 云端的后台命令最长 2 小时、回合结束后会被停：跟随�
 python3 -m unittest discover -s tests -v
 ```
 
-`tests/mock_colab.py` 按公开的接口文档模拟 Colab API、MCP、实例文件接口、实例本机的 unassign 服务、Google Drive（列文件、建文件夹、断点续传、下载、删除）和 Google 令牌接口，"实例"就是本机进程。`tests/test_colab_gpu.py` 覆盖：正常取回（含 70 MB 分块上传和下载）、分块上传丢回应、只取部分文件、任务报错、超时、SIGTERM、调度脚本被 SIGKILL 后实例自毁、自删持续重试、心跳令牌提前换新、宽限期上限、换卡、不合格的卡不申请、清理只动过期的本工具实例、凭据错误和粘贴错误、doctor；Drive 中转：大文件和目录经 Drive 送达且不走慢路、开实例前就传完、任务报错也删临时文件、续传丢了回应的一块、拉取失败重试、Drive 未启用时退回直传、实例拿到缓存目录、清理只动过期的临时文件。`tests/test_unattended.py` 覆盖：帧段切分和逐段取回、重跑只渲缺的帧、到时间停下并给出下一步、出错时抢救已渲的帧、预算太小不开实例、`--max-cu` 超上限被拒、预算换成时间上限、预计超预算被拒、同一任务不重复开、别的任务不碰、`--detach` 后从新进程 `wait`、`wait --for` 先返回、脱离的任务没人取时自删、`wait` 被打断不删实例、`cancel`、长任务自动脱离、GPU 退避重试与放弃、实例被收回后换一台接着渲、产物太大合成视频、`estimate`、脱离的任务在 `wait` 结束前保留 Drive 上的文件、换的实例再从 Drive 拉一次。`tests/test_review_fixes.py` 是 2026-12-13 代码审查各条问题的回归测试：按帧段跑时 Drive 只拉一次、脱离后令牌过期也不影响后面的帧段、响应体传到一半断开（`IncompleteRead`）会重试而不是崩、任何异常都有 `SUMMARY`、帧段之间一次取回失败不结束任务、取回大文件期间心跳不停、脱离的任务出错时 `next` 是 `wait`、看门程序崩了实例照样自删、取回一半的文件不会留成残帧、`UNCONFIRMED` 给出 `cancel` 命令、`ask_human` 和 `kind`、`cancel` 必须写任务名而 `wait` 不碰别的会话的任务、清理遗留实例失败不挡路、启动任务重试、`ls --json` 和带时区的时间、换卡重试不污染 `cleanup`、`estimate` 的 `next` 去掉 `--sample=N`、开机时间算进自动脱离。`tests/test_keepalive.py` 里模拟的 Colab 会收回几秒没经 MCP 跑过代码的实例（真的是约 25 分钟）：不保活时忙着的实例也会被收回（修之前的样子）、`run` 保活到任务跑完、取回大文件期间照样保活、`wait` 给脱离的任务保活、脱离后的 `SUMMARY` 和 `wait --for` 写出 `reclaim_after`、没人 `wait` 的脱离任务会被收回、只碰自己的实例、一次保活失败不影响任务。`tests/test_setup.py` 覆盖 `doctor --setup`：能查出来的每一步问题（缺变量、格式不对、refresh token 填成访问令牌或授权码、Project ID 填成项目名称、`invalid_client`、`unauthorized_client`、`invalid_grant`、令牌没有 colaboratory 范围、Colab API 没启用、配额项目不能用、免费档开不了显卡），不挡路的提醒（Drive API 没启用、令牌没有 drive.file、没设 COLAB_QUOTA_PROJECT），以及任何凭据都不会被打印。`tests/test_lib_sh.py` 用假的 curl 和 nvidia-smi 检查 `blender_bin` 的校验，以及没有 GPU 时 Blender 任务以退出码 12 停下；开着 Drive 缓存时校验照样成立，第一台实例存进缓存、下一台不连 blender.org 也能用，sha256 对不上的缓存副本不会被下载，`drive.py` 存取往返一致、同一文件只存一份。
+`tests/mock_colab.py` 按公开的接口文档模拟 Colab API、MCP、实例文件接口、实例本机的 unassign 服务、Google Drive（列文件、建文件夹、断点续传、下载、删除）和 Google 令牌接口，"实例"就是本机进程。`tests/test_colab_gpu.py` 覆盖：正常取回（含 70 MB 分块上传和下载）、分块上传丢回应、只取部分文件、任务报错、超时、SIGTERM、调度脚本被 SIGKILL 后实例自毁、自删持续重试、心跳令牌提前换新、宽限期上限、换卡、不合格的卡不申请、清理只动过期的本工具实例、凭据错误和粘贴错误、doctor；Drive 中转：大文件和目录经 Drive 送达且不走慢路、开实例前就传完、任务报错也删临时文件、续传丢了回应的一块、拉取失败重试、Drive 未启用时退回直传、实例拿到缓存目录、清理只动过期的临时文件。`tests/test_unattended.py` 覆盖：帧段切分和逐段取回、重跑只渲缺的帧、到时间停下并给出下一步、出错时抢救已渲的帧、预算太小不开实例、`--max-cu` 超上限被拒、预算换成时间上限、预计超预算被拒、同一任务不重复开、别的任务不碰、`--detach` 后从新进程 `wait`、`wait --for` 先返回、脱离的任务没人取时自删、`wait` 被打断不删实例、`cancel`、长任务自动脱离、GPU 退避重试与放弃、实例被收回后换一台接着渲、产物太大合成视频、`estimate`、脱离的任务在 `wait` 结束前保留 Drive 上的文件、换的实例再从 Drive 拉一次。`tests/test_review_fixes.py` 是 2026-12-13 代码审查各条问题的回归测试：按帧段跑时 Drive 只拉一次、脱离后令牌过期也不影响后面的帧段、响应体传到一半断开（`IncompleteRead`）会重试而不是崩、任何异常都有 `SUMMARY`、帧段之间一次取回失败不结束任务、取回大文件期间心跳不停、脱离的任务出错时 `next` 是 `wait`、看门程序崩了实例照样自删、取回一半的文件不会留成残帧、`UNCONFIRMED` 给出 `cancel` 命令、`ask_human` 和 `kind`、`cancel` 必须写任务名而 `wait` 不碰别的会话的任务、清理遗留实例失败不挡路、启动任务重试、`ls --json` 和带时区的时间、换卡重试不污染 `cleanup`、`estimate` 的 `next` 去掉 `--sample=N`、开机时间算进自动脱离。`tests/test_keepalive.py` 里模拟的 Colab 会收回几秒没经 MCP 跑过代码的实例（真的是约 25 分钟）：不保活时忙着的实例也会被收回（修之前的样子）、`run` 保活到任务跑完、取回大文件期间照样保活、`wait` 给脱离的任务保活、脱离后的 `SUMMARY` 和 `wait --for` 写出 `reclaim_after`、没人 `wait` 的脱离任务会被收回、只碰自己的实例、一次保活失败不影响任务。`tests/test_report_fixes.py` 是 2026-12-13 使用报告的回归测试：很多文件打成一个包取回（帧段也是），打包失败退回逐个取回，`--bundle-files 0` 关掉；`wait` 跨 `--for` 返回和第二次 `wait` 一直保活；`nvidia_egl` 写 EGL 配置、没有显卡或 `NVIDIA_EGL=0` 时不动、找不到驱动库时提醒；EEVEE 在 llvmpipe 上渲完第一帧以退出码 12 停下（Cycles 不受影响，`ALLOW_CPU=1` 放行）；着色器缓存第一台存、下一台取，没有新东西不重存，变大了替换旧的，`blender.sh` 端到端。`tests/test_setup.py` 覆盖 `doctor --setup`：能查出来的每一步问题（缺变量、格式不对、refresh token 填成访问令牌或授权码、Project ID 填成项目名称、`invalid_client`、`unauthorized_client`、`invalid_grant`、令牌没有 colaboratory 范围、Colab API 没启用、配额项目不能用、免费档开不了显卡），不挡路的提醒（Drive API 没启用、令牌没有 drive.file、没设 COLAB_QUOTA_PROJECT），以及任何凭据都不会被打印。`tests/test_lib_sh.py` 用假的 curl 和 nvidia-smi 检查 `blender_bin` 的校验，以及没有 GPU 时 Blender 任务以退出码 12 停下；开着 Drive 缓存时校验照样成立，第一台实例存进缓存、下一台不连 blender.org 也能用，sha256 对不上的缓存副本不会被下载，`drive.py` 存取往返一致、同一文件只存一份。
 
 每次推送和拉取请求都会由 GitHub Actions（`.github/workflows/test.yml`）跑这套测试，不需要任何凭据。
 

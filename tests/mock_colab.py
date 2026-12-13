@@ -393,6 +393,11 @@ def make_handler(state, base):
                     self.close_connection = True
                     return
                 return self.send(201, {'path': rel, 'type': 'file'})
+            if route == 'api/contents' and method == 'DELETE':
+                if os.path.isfile(real):
+                    os.remove(real)
+                    return self.send(204, raw=b'', ctype='text/plain')
+                return self.send(404, raw=b'missing', ctype='text/plain')
             if route == 'api/contents' and method == 'GET':
                 if os.path.isdir(real):
                     items = []

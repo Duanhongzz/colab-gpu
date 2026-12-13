@@ -6,7 +6,9 @@ heartbeat. With the drive.file scope that token sees only the files this tool ma
 
     python3 $LIB/drive.py pull                   # staged --put files into $IN (run before the job)
     python3 $LIB/drive.py get NAME DEST [SHA256] # copy NAME from the cache; exit 1 if it is not there
-    python3 $LIB/drive.py put NAME SRC [--remove]  # add SRC to the cache as NAME (skipped if there)
+    python3 $LIB/drive.py put NAME SRC [--remove] [--replace]
+                                                 # add SRC to the cache as NAME (skipped if there);
+                                                 # --replace: then delete older copies named NAME
 
 Exit status: 0 done, 1 failed or not in the cache, 2 Drive is not set up for this run.
 Standard library only.
@@ -122,7 +124,7 @@ def cached(cfg, name):
         raise NotSetUp()
     q = f"'{cfg['cache']}' in parents and name = {quote(name)} and trashed = false"
     return api_json('GET', f"{cfg['api']}/drive/v3/files?" + urllib.parse.urlencode({
-        'q': q, 'orderBy': 'createdTime desc', 'fields': 'files(id,name,size,sha256Checksum)'})).get('files', [])
+        'q': q, 'orderBy': 'createdTime desc', 'fields': 'files(id,name,size,sha256Checksum,createdTime)'})).get('files', [])
 
 
 def cmd_pull(cfg):
@@ -164,13 +166,13 @@ def cmd_get(cfg, name, dest, sha256=None):
     return 1
 
 
-def cmd_put(cfg, name, src, remove=False):
+def cmd_put(cfg, name, src, remove=False, replace=False):
     try:
         size, sha = os.path.getsize(src), sha256_of(src)
         if any(m.get('sha256Checksum') in (None, sha) for m in cached(cfg, name)):
             return 0
         status, h, r = call('POST', f"{cfg['api']}/upload/drive/v3/files?uploadType=resumable"
-                                    '&fields=id,size,sha256Checksum',
+                                    '&fields=id,size,sha256Checksum,createdTime',
                             json.dumps({'name': name, 'parents': [cfg['cache']]}).encode(),
                             {'content-type': 'application/json', 'x-upload-content-length': str(size)})
         r.read()
@@ -202,6 +204,12 @@ def cmd_put(cfg, name, src, remove=False):
         if meta.get('sha256Checksum', sha) != sha:
             call('DELETE', f"{cfg['api']}/drive/v3/files/{meta['id']}")[2].read()
             raise OSError('Drive 上的副本校验不对，已删掉')
+        if replace:
+            # A file that grows (the shader cache) keeps one name: drop the copies made before this one.
+            # Only older ones, so two runtimes saving at once still leave the newest.
+            for old in cached(cfg, name):
+                if old['id'] != meta['id'] and old.get('createdTime', '') < meta.get('createdTime', ''):
+                    call('DELETE', f"{cfg['api']}/drive/v3/files/{old['id']}")[2].read()
         say(f'{name} 已存进 Drive 缓存，下次开机直接用')
         return 0
     finally:
@@ -222,7 +230,7 @@ def main(argv):
             return cmd_pull(cfg)
         if argv[0] == 'get':
             return cmd_get(cfg, *argv[1:4])
-        return cmd_put(cfg, argv[1], argv[2], '--remove' in argv[3:])
+        return cmd_put(cfg, argv[1], argv[2], '--remove' in argv[3:], '--replace' in argv[3:])
     except NotSetUp:
         return 2
     except (OSError, ValueError, KeyError, http.client.HTTPException) as e:

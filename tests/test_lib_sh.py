@@ -43,7 +43,10 @@ esac
 FAKE_BLENDER = '#!/usr/bin/env bash\necho "$@" > "$OUT/blender-ran"\n'
 
 
-class BlenderBin(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """A runtime job folder, a fake blender.org (curl), nvidia-smi and Blender. No tests of its own."""
+    fake_blender = FAKE_BLENDER
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -61,8 +64,8 @@ class BlenderBin(unittest.TestCase):
         with tarfile.open(fileobj=buf, mode='w:xz') as tar:
             info = tarfile.TarInfo(f'blender-{VERSION}-linux-x64/blender')
             info.mode = 0o755
-            info.size = len(FAKE_BLENDER)
-            tar.addfile(info, io.BytesIO(FAKE_BLENDER.encode()))
+            info.size = len(self.fake_blender)
+            tar.addfile(info, io.BytesIO(self.fake_blender.encode()))
         tarball.write_bytes(buf.getvalue())
         self.good_sha = hashlib.sha256(buf.getvalue()).hexdigest()
         self.cache = self.root / 'cache'
@@ -72,7 +75,8 @@ class BlenderBin(unittest.TestCase):
         self.env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}', FAKE_TARBALL=str(tarball),
                         FAKE_NAME=TARBALL, FAKE_SHA=self.good_sha, BLENDER_VERSION=VERSION,
                         BLENDER_CACHE=str(self.cache), JOB=str(job), IN=str(job / 'in'), OUT=str(job / 'out'),
-                        LIB=str(JOBS))
+                        LIB=str(JOBS), EGL_VENDOR_DIR=str(self.root / 'egl_vendor.d'),
+                        NV_SHADER_CACHE_DIR=str(self.root / 'nv-shader-cache'))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -87,6 +91,8 @@ class BlenderBin(unittest.TestCase):
         return subprocess.run(['bash', str(JOBS / 'blender.sh'), 'scene.blend', '-o', '{OUT}/f'],
                               env=self.env, capture_output=True, text=True, timeout=60)
 
+
+class BlenderBin(Fixture):
     def test_good_checksum_returns_the_binary(self):
         p = self.blender_bin()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -141,7 +147,7 @@ class BlenderBin(unittest.TestCase):
             'class _H(list): pass\n'
             'def persistent(f): return f\n'
             'app = types.SimpleNamespace(handlers=types.SimpleNamespace(persistent=persistent, load_post=_H(), '
-            'render_pre=_H(), render_init=_H()))\n'
+            'render_pre=_H(), render_init=_H(), render_post=_H()))\n'
             'data = types.SimpleNamespace(scenes=[])\n')
         env = dict(self.env, PYTHONPATH=str(stub))
         p = subprocess.run(['python3', script], env=env, capture_output=True, text=True, timeout=30)
@@ -152,9 +158,8 @@ class BlenderBin(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
 
-class DriveCache(BlenderBin):
-    """Same fake blender.org, plus a mock Drive set up the way colab_gpu.py sets it up for a run.
-    Inherits every BlenderBin test, so a bad checksum must stop the job with Drive on as well."""
+class DriveFixture(Fixture):
+    """Same fake blender.org, plus a mock Drive set up the way colab_gpu.py sets it up for a run."""
 
     def setUp(self):
         super().setUp()
@@ -193,6 +198,10 @@ class DriveCache(BlenderBin):
                 return
             time.sleep(0.1)
         self.fail(f'{path} was never removed')
+
+
+class DriveCache(DriveFixture, BlenderBin):
+    """Inherits every BlenderBin test, so a bad checksum must stop the job with Drive on as well."""
 
     def test_good_checksum_returns_the_binary(self):
         p = self.blender_bin()

@@ -54,7 +54,33 @@ blender_bin() {
         libxfixes3 libgl1 libegl1; } >&2
   fi
   optix_denoiser_weights >&2 || echo "== 警告：没装上 OptiX 降噪权重，场景里用 OptiX 降噪会报错，可改用 OpenImageDenoise" >&2
+  nvidia_egl >&2 || true
   echo "$bin"
+}
+
+# Colab mounts the NVIDIA driver libraries (/usr/lib64-nvidia) but registers only Mesa with libglvnd's
+# EGL loader, so headless Blender's OpenGL (EEVEE, Workbench, the GPU compositor) lands on llvmpipe, the
+# CPU: 2-4 minutes a 1080p frame instead of seconds. Register the NVIDIA library as well (10_ sorts
+# before Mesa's 50_). Measured on L4 2026-12-13: renderer 'llvmpipe' before, 'NVIDIA L4/PCIe/SSE2' after,
+# without __EGL_VENDOR_LIBRARY_FILENAMES. NVIDIA_EGL=0 leaves EGL alone.
+nvidia_egl() {
+  local dir="${EGL_VENDOR_DIR:-/usr/share/glvnd/egl_vendor.d}" lib='' d
+  [ "${NVIDIA_EGL:-1}" = 1 ] || return 0
+  command -v nvidia-smi >/dev/null || return 0
+  [ -s "$dir/10_nvidia.json" ] && return 0
+  lib=$(ldconfig -p 2>/dev/null | awk '$1 == "libEGL_nvidia.so.0" {print $NF; exit}')
+  if [ -z "$lib" ]; then
+    for d in ${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH//:/ }} /usr/lib64-nvidia /usr/lib/x86_64-linux-gnu; do
+      if [ -e "$d/libEGL_nvidia.so.0" ]; then lib="$d/libEGL_nvidia.so.0"; break; fi
+    done
+  fi
+  if [ -z "$lib" ]; then
+    echo "== 警告：找不到 libEGL_nvidia.so.0，EEVEE 会落到 CPU 软渲染（llvmpipe），Blender 渲完第一帧会以退出码 12 停下"
+    return 1
+  fi
+  mkdir -p "$dir" &&
+    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' "$lib" > "$dir/10_nvidia.json" &&
+    echo "== EGL 改用 NVIDIA 驱动（$lib），EEVEE 在 GPU 上渲"
 }
 
 # Colab mounts the NVIDIA driver libraries but not /usr/share/nvidia/nvoptix.bin, so Cycles fails with
@@ -114,9 +140,62 @@ cjk_fonts() {
   touch "$mark"
 }
 
+# NVIDIA's OpenGL shader cache, kept in the Drive cache between runtimes. EEVEE compiles its shaders
+# through the driver on first use: 7 minutes on L4 and 13 on T4 for a full film scene (usage report
+# 2026-12-13), every new runtime. The driver keeps the compiled shaders on disk, and a copy restored on
+# another runtime is used as is (measured on L4 2026-12-13: 40 materials 36.7 s cold, 1.4 s warm, also
+# after a tar round trip). Keyed by GPU model, driver and Blender version.
+#   shader_cache_on    before Blender: fixed cache folder (the driver only uses one that exists), and
+#                      once per runtime the saved copy from Drive
+#   shader_cache_save  after Blender: store the folder in Drive when it grew (NV_SHADER_CACHE_MAX_MB, 2048)
+# jobs/blender.sh calls both. NV_SHADER_CACHE=0 turns it off.
+shader_cache_dir() { echo "${NV_SHADER_CACHE_DIR:-/content/nv-shader-cache}"; }
+shader_cache_name() {
+  local gpu driver
+  IFS=, read -r gpu driver < <(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)
+  gpu=$(echo "${gpu#NVIDIA }" | tr -c 'A-Za-z0-9.\n' '-' | tr -d '\n')
+  driver=$(echo "$driver" | tr -d ' ')
+  [ -n "$gpu" ] && [ -n "$driver" ] || return 1
+  echo "nv-glcache-$gpu-$driver-blender-${BLENDER_VERSION:-5.1.2}.tar"
+}
+shader_cache_on() {
+  local dir name
+  [ "${NV_SHADER_CACHE:-1}" = 1 ] && command -v nvidia-smi >/dev/null || return 0
+  dir=$(shader_cache_dir)
+  mkdir -p "$dir" || return 1
+  export __GL_SHADER_DISK_CACHE=1 __GL_SHADER_DISK_CACHE_PATH="$dir" __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 \
+    __GL_SHADER_DISK_CACHE_SIZE=10737418240
+  [ -e "$dir.size" ] && return 0  # restored (or tried) earlier on this runtime
+  if name=$(shader_cache_name) && drive_cache_get "$name" "$dir.tar" >&2; then
+    if tar -xf "$dir.tar" -C "$dir"; then
+      echo "== 着色器缓存来自 Drive（$name），EEVEE 不用重新编译着色器" >&2
+    fi
+  fi
+  rm -f "$dir.tar"
+  du -sb "$dir" | cut -f1 > "$dir.size"
+}
+shader_cache_save() {
+  local dir size before name
+  [ "${NV_SHADER_CACHE:-1}" = 1 ] && command -v nvidia-smi >/dev/null && drive_cache_on || return 0
+  dir=$(shader_cache_dir)
+  [ -d "$dir" ] || return 0
+  size=$(du -sb "$dir" | cut -f1)
+  before=$(cat "$dir.size" 2>/dev/null || echo 0)
+  [ "$size" -gt $(( before + (1 << 20) )) ] || return 0  # nothing new worth a copy
+  if [ "$size" -gt $(( ${NV_SHADER_CACHE_MAX_MB:-2048} << 20 )) ]; then
+    echo "== 着色器缓存 $(( size >> 20 )) MB，超过 NV_SHADER_CACHE_MAX_MB，不存进 Drive" >&2
+    return 0
+  fi
+  name=$(shader_cache_name) || return 0
+  # In the foreground: the runtime may be deleted soon after the job ends. Seconds at Drive speed.
+  tar -cf "$dir.tar" -C "$dir" . && timeout 600 python3 "$LIB/drive.py" put "$name" "$dir.tar" --remove --replace >&2 &&
+    echo "$size" > "$dir.size"
+  rm -f "$dir.tar"
+}
+
 # Writes a Blender startup script, prints its path. It turns on OptiX (else CUDA), and exits Blender with
-# code 12 when neither is there, unless ALLOW_CPU=1: a CPU render on a GPU runtime only burns compute
-# units. Handlers keep every scene on the GPU, including scenes a script builds later, --factory-startup
+# code 12 when neither is there, or when EEVEE/Workbench rendered its first frame on llvmpipe (the CPU),
+# unless ALLOW_CPU=1: a CPU render on a GPU runtime only burns compute units. Handlers keep every scene on the GPU, including scenes a script builds later, --factory-startup
 # scenes and .blend files loaded after it. Frames already in the output folder are skipped (the segment
 # is being retried), unless BLENDER_OVERWRITE=1.
 gpu_setup_py() {
@@ -165,9 +244,33 @@ def claude_gpu_report(scene, *_args):
     print(f'GPU_RENDER {scene.name} {engine} {device} {kind or "CPU"}', flush=True)
 
 
+RENDERER = []
+
+
+@bpy.app.handlers.persistent
+def claude_gpu_renderer(scene, *_args):
+    """Blender's OpenGL only starts with the first render, so look after the first frame: on llvmpipe
+    (Mesa's CPU rasterizer) an EEVEE frame takes minutes instead of seconds. Stop with 12 then."""
+    if RENDERER:
+        return
+    try:
+        import gpu
+        RENDERER.append(gpu.platform.renderer_get())
+        vendor = gpu.platform.vendor_get()
+    except Exception:  # noqa: BLE001 - not started (Cycles alone does not need it), or no such API
+        return
+    print(f'GPU_RENDERER {vendor} | {RENDERER[0]}', flush=True)
+    soft = any(w in RENDERER[0].lower() for w in ('llvmpipe', 'softpipe', 'software'))
+    if soft and scene.render.engine != 'CYCLES' and os.environ.get('ALLOW_CPU') != '1':
+        print(f'== 错误：{scene.render.engine} 在用 CPU 软渲染（{RENDERER[0]}），不是 NVIDIA 显卡：EGL 没配好，'
+              '见 job.log 里 blender_bin 的提示。确实要用 CPU，加 --env ALLOW_CPU=1。', file=sys.stderr, flush=True)
+        os._exit(12)
+
+
 for handlers, fn in ((bpy.app.handlers.load_post, claude_gpu_everywhere),
                      (bpy.app.handlers.render_pre, claude_gpu_everywhere),
-                     (bpy.app.handlers.render_init, claude_gpu_report)):
+                     (bpy.app.handlers.render_init, claude_gpu_report),
+                     (bpy.app.handlers.render_post, claude_gpu_renderer)):
     if fn.__name__ not in [h.__name__ for h in handlers]:
         handlers.append(fn)
 claude_gpu_everywhere()
