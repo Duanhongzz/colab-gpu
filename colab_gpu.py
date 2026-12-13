@@ -15,12 +15,15 @@ Standard library only. See README.md next to this file.
 import argparse
 import base64
 import fnmatch
+import hashlib
 import json
 import os
 import posixpath
 import shlex
 import signal
 import sys
+import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -36,6 +39,9 @@ DRIVE = os.environ.get('COLAB_GPU_DRIVE', 'https://www.googleapis.com').rstrip('
 REMOTE_ROOT = os.environ.get('COLAB_GPU_REMOTE_ROOT', '/content/claude-jobs')
 PREFIX = 'claude-'
 HERE = Path(__file__).resolve().parent
+DRIVE_HOME = 'colab-gpu'  # Drive folder: tmp/ for staged --put files, cache/ for the runtime's downloads
+DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file'
+FOLDER_MIME = 'application/vnd.google-apps.folder'
 CHUNK = 8 << 20           # bytes of file data per upload request: ~40 s at the measured 0.2 MB/s
 MAX_GRACE_MINUTES = 45    # the heartbeat token must outlive the grace period, and Google's last 60 minutes
 GRPC = {3: 'INVALID_ARGUMENT', 4: 'DEADLINE_EXCEEDED', 5: 'NOT_FOUND', 6: 'ALREADY_EXISTS',
@@ -975,10 +981,12 @@ def start_job(a, colab, auth, guard, ledger, out_dir, summary, command, uploads,
               'meta': {'name': a.name, 'out_dir': str(out_dir), 'get': a.get, 'max_download_mb': a.max_download_mb,
                        'frame_files': a.frame_files, 'requested': requested, 'fps': a.fps,
                        'todo': ranges_text(frames) if frames else None, 'spec': describe(key), 'rate': rate,
-                       'created': created, 'launched': None}}
+                       'created': created, 'launched': None, 'drive_tmp': getattr(a, 'drive_tmp', None)}}
     att = Attachment(colab, auth, rt, config, out_dir, ledger, a)
     rt.put(f'{job}/agent.py', (HERE / 'remote_agent.py').read_bytes())
     att.heartbeat()
+    if getattr(a, 'drive_json', None):  # where the runtime finds staged --put files and its download cache
+        rt.put(f'{job}/ctl/drive.json', json.dumps(a.drive_json).encode())
     made = set()
     for local, remote in uploads:
         target = posixpath.normpath(posixpath.join(job, 'in', remote))
@@ -990,7 +998,7 @@ def start_job(a, colab, auth, guard, ledger, out_dir, summary, command, uploads,
     config['meta']['launched'] = time.time()
     config['meta']['setup_seconds'] = round(config['meta']['launched'] - created, 1)
     rt.put(f'{job}/ctl/config.json', json.dumps(config).encode())
-    log(f'启动任务：{command}' + (f'（帧 {ranges_text(frames)}）' if frames else ''))
+    log(f'启动任务：{command.replace(PULL, "")}' + (f'（帧 {ranges_text(frames)}）' if frames else ''))
     result = colab.mcp('execute_code', {'runtime': name, 'code': LAUNCH.format(job=job)}, timeout=180)
     if 'CLAUDE_AGENT_READY' not in json.dumps(result):
         raise Fail('启动任务没有回应：' + json.dumps(result, ensure_ascii=False)[:500])
@@ -1054,6 +1062,51 @@ def finish(summary, att, ledger, guard, code_ok):
     return 0 if code_ok(summary) else 1
 
 
+PULL = 'python3 "$LIB/drive.py" pull || exit 97\n'  # exit 97: staged files could not be pulled (see job.log)
+
+
+def stage_for_run(a, drive, uploads, command, workdir, summary):
+    """Send big --put files through Drive and tell the runtime where its Drive cache is.
+
+    Runs before any runtime exists. Returns the uploads left for the runtime's own file API and the
+    command, which pulls the staged files first. Sets a.drive_json (written to ctl/drive.json on the
+    runtime) and a.drive_tmp (the folder to delete once the job is over).
+    """
+    a.drive_json = a.drive_tmp = None
+    available = (a.drive_put_mb or not a.no_drive_cache) and not drive.unavailable()
+    if available and not a.no_sweep:
+        try:
+            drive_sweep(drive, quiet=True)
+        except (Fail, ApiError) as e:
+            log(f'清理 Drive 临时文件失败，不影响这次任务：{e}')
+    keep = a.keep_minutes * 60 if a.detached else 2 * a.grace_minutes * 60
+    tmp_name = f'{PREFIX}d{int((time.time() + 7200 + a.max_minutes * 60 + keep) / 60) + 1}-{uuid.uuid4().hex[:6]}'
+    puts = [x for spec in a.put for x in local_files(spec)]
+    direct, pulls = stage_puts(drive, a.put, a.drive_put_mb, tmp_name, workdir)  # says why when Drive is off
+    uploads = direct + [u for u in uploads if u not in puts]
+    if available:
+        a.drive_tmp = drive.tmp
+        a.drive_json = {'api': DRIVE, 'pull': pulls,
+                        'cache': None if a.no_drive_cache else drive.folder(DRIVE_HOME, 'cache')}
+    if pulls:
+        summary['via_drive'] = [p['name'] for p in pulls]
+        command = PULL + command
+    return uploads, command
+
+
+def release_staged(drive, folder, att, guard):
+    """Delete a run's staged --put files from Drive once no runtime can still be pulling them."""
+    if not folder:
+        return
+    if att and att.config['detached'] and att.config['runtime'] not in (guard.report if guard else {}):
+        return  # still running on its own: wait deletes them at the end, or sweep once the deadline passes
+    try:
+        drive.delete(folder)
+    except (Fail, ApiError) as e:
+        if getattr(e, 'http', None) != 404:
+            log(f'删 Drive 临时文件失败（下次 run 或 sweep 会清理）：{e}')
+
+
 def cmd_run(a):
     if not (a.script or a.cmd):
         raise Fail('要给 --script 或 --cmd。')
@@ -1109,8 +1162,14 @@ def cmd_run(a):
     auth = Auth()
     colab = Colab(auth)
     summary = {'name': a.name, 'state': 'not-started', 'exit_code': None, 'outputs': [], 'out_dir': str(out_dir)}
+    drive, workdir = Drive(auth), tempfile.TemporaryDirectory(prefix='colab-gpu-')
+    try:
+        with Guard(colab):  # owns no runtime yet: only turns a signal into Interrupted, so Drive is tidied
+            uploads, command = stage_for_run(a, drive, uploads, command, Path(workdir.name), summary)
+    except Interrupted as e:
+        summary['state'] = f'interrupted-{e}'
     att, guard, restarts, earlier = None, None, 0, []
-    while True:
+    while not summary['state'].startswith('interrupted'):
         try:
             with Guard(colab) as guard:
                 att = start_job(a, colab, auth, guard, ledger, out_dir, summary, command, uploads, frames, requested)
@@ -1149,6 +1208,8 @@ def cmd_run(a):
         break
     if att:
         att.fetched[:0] = earlier
+    release_staged(drive, drive.tmp, att, guard)
+    workdir.cleanup()
     if a.estimate_only and att and summary['state'] == 'done':
         report_estimate(att, ledger, summary, a)
     if a.drive and summary.get('outputs') is not None and att and att.fetched:
@@ -1242,6 +1303,7 @@ def cmd_wait(a):
         log(f'出错：{e}')
         if config['detached'] and not isinstance(e, Gone):
             summary['next'] = f'{me()} wait {rid}'
+    release_staged(Drive(auth), meta.get('drive_tmp'), att, guard)
     code = finish(summary, att, ledger, guard, lambda s: s['state'] in ('done', 'running'))
     return 130 if summary['state'].startswith('interrupted') else code
 
@@ -1254,50 +1316,179 @@ def cmd_cancel(a):
     return 0 if report == 'deleted' else 1
 
 
-def drive_upload(auth, files, folder_name):
-    """Upload files into Drive/Claude 渲染/<folder_name>/ with the drive.file scope; returns links."""
-    if 'https://www.googleapis.com/auth/drive.file' not in auth.scopes:
-        raise Fail('refresh token 没有 drive.file 授权，跳过 Drive。')
+class Drive:
+    """Google Drive with the drive.file scope, which sees only the files this tool made.
 
-    def call(method, url, body=None, headers=None):
-        status, h, raw = http(method, url, {**auth.headers(), **(headers or {})}, body, timeout=600)
-        if status >= 400 and status != 308:
+    Everything lives under one folder, colab-gpu/: tmp/ holds --put files staged for one run (deleted
+    after it), cache/ holds downloads the runtime keeps for next time (Blender, nvoptix.bin, fonts).
+    """
+
+    def __init__(self, auth):
+        self.auth, self.folders, self._why = auth, {}, None
+        self.tmp = None  # the folder holding this run's staged --put files
+
+    def call(self, method, url, body=None, headers=None, timeout=600, retries=4):
+        url = url if url.startswith('http') else DRIVE + url
+        status, h, raw = http(method, url, {**self.auth.headers(), **(headers or {})}, body, timeout, retries)
+        if status >= 400:
             if b'SERVICE_DISABLED' in raw:
-                raise Fail('Google Cloud 项目里还没启用 Google Drive API：到 API 库搜 Google Drive API 点「启用」，'
-                           '几分钟后生效。产物仍在本地输出目录里。')
+                raise Fail('Google Cloud 项目里还没启用 Google Drive API（到 API 库搜 Google Drive API 点「启用」，'
+                           '几分钟后生效）')
             raise api_error(status, raw)
         return status, h, raw
 
-    def folder(name, parent=None):
-        q = f"name = '{name}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-        if parent:
-            q += f" and '{parent}' in parents"
-        _, _, raw = call('GET', f'{DRIVE}/drive/v3/files?' + urllib.parse.urlencode({'q': q, 'fields': 'files(id)'}))
-        found = json.loads(raw).get('files')
-        if found:
-            return found[0]['id']
-        meta = {'name': name, 'mimeType': 'application/vnd.google-apps.folder', **({'parents': [parent]} if parent else {})}
-        _, _, raw = call('POST', f'{DRIVE}/drive/v3/files?fields=id', meta)
-        return json.loads(raw)['id']
+    def unavailable(self):
+        """'' when Drive works with this token, else the reason. Asks Google once."""
+        if self._why is None:
+            try:
+                self.auth.token()
+                if DRIVE_SCOPE not in self.auth.scopes:
+                    raise Fail('refresh token 没有 drive.file 授权')
+                self.folder(DRIVE_HOME, 'cache')
+                self._why = ''
+            except (Fail, ApiError) as e:
+                self._why = str(e)
+        return self._why
 
-    parent = folder(folder_name, folder('Claude 渲染'))
-    links = {}
-    for f in files:
-        size = f.stat().st_size
-        _, h, _ = call('POST', f'{DRIVE}/upload/drive/v3/files?uploadType=resumable&fields=id,webViewLink',
-                       {'name': f.name, 'parents': [parent]},
-                       {'x-upload-content-length': str(size)})
-        session, sent, raw = h['location'], 0, b''
-        with open(f, 'rb') as src:
+    def find(self, parent, name=None, folders=False):
+        q = [f"'{parent}' in parents", 'trashed = false']
+        if name is not None:
+            q.append('name = ' + drive_quote(name))
+        if folders:
+            q.append(f"mimeType = '{FOLDER_MIME}'")
+        _, _, raw = self.call('GET', '/drive/v3/files?' + urllib.parse.urlencode({
+            'q': ' and '.join(q), 'orderBy': 'createdTime desc', 'pageSize': 1000,
+            'fields': 'files(id,name,size,createdTime,sha256Checksum)'}))
+        return json.loads(raw).get('files', [])
+
+    def mkdir(self, name, parent=None):
+        meta = {'name': name, 'mimeType': FOLDER_MIME, **({'parents': [parent]} if parent else {})}
+        return json.loads(self.call('POST', '/drive/v3/files?fields=id', meta)[2])['id']
+
+    def folder(self, *path):
+        """The id of the folder at this path under My Drive, made where missing."""
+        for depth in range(1, len(path) + 1):
+            key = path[:depth]
+            if key not in self.folders:
+                parent = self.folders.get(key[:-1], 'root')
+                found = self.find(parent, key[-1], folders=True)
+                self.folders[key] = found[0]['id'] if found else self.mkdir(key[-1], parent)
+        return self.folders[path]
+
+    def upload(self, src, name, parent, chunk=32 << 20):
+        """Resumable upload of the file `src`; resumes where Google says it stopped. Returns the metadata."""
+        size, sha = src.stat().st_size, file_sha256(src)
+        _, h, _ = self.call('POST', '/upload/drive/v3/files?uploadType=resumable&fields=id,name,size,sha256Checksum,'
+                            'webViewLink', {'name': name, 'parents': [parent]}, {'x-upload-content-length': str(size)})
+        session, sent, failures = h['location'], 0, 0
+        with open(src, 'rb') as f:
             while True:
-                piece = src.read(8 << 20)
-                end = sent + len(piece) - 1
-                rng = f'bytes {sent}-{end}/{size}' if piece else f'bytes */{size}'
-                status, _, raw = call('PUT', session, piece, {'content-range': rng})
-                sent += len(piece)
+                f.seek(sent)
+                piece = f.read(chunk)
+                rng = f'bytes {sent}-{sent + len(piece) - 1}/{size}' if piece else f'bytes */{size}'
+                try:
+                    status, h, raw = self.call('PUT', session, piece, {'content-range': rng}, retries=0)
+                except (Fail, ApiError) as e:
+                    if isinstance(e, ApiError) and e.http < 500 and e.http != 429 or failures >= 5:
+                        raise
+                    failures += 1
+                    time.sleep(2 ** failures)
+                    status, h, raw = self.call('PUT', session, b'', {'content-range': f'bytes */{size}'})
                 if status != 308:
                     break
-        links[f.name] = json.loads(raw).get('webViewLink')
+                sent = int(h['range'].rsplit('-', 1)[1]) + 1 if h.get('range') else 0
+        meta = json.loads(raw)
+        if meta.get('sha256Checksum', sha) != sha or int(meta.get('size', size)) != size:
+            self.delete(meta['id'])
+            raise Fail(f'Drive 上的 {name} 和本地不一致，已删掉')
+        return meta
+
+    def delete(self, fid):
+        """Deletes for good (no trash), with everything inside when it is a folder."""
+        self.call('DELETE', f'/drive/v3/files/{fid}')
+
+
+def drive_quote(text):
+    return "'" + text.replace('\\', '\\\\').replace("'", "\\'") + "'"
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def drive_sweep(drive, mode='expired', quiet=False):
+    """Delete --put files staged in Drive by runs that are over (or all of this tool's, by mode)."""
+    gone = []
+    for item in drive.find(drive.folder(DRIVE_HOME, 'tmp')):
+        deadline = runtime_deadline(item['name'])
+        if mode != 'expired' or deadline is None or time.time() > deadline + 300:
+            drive.delete(item['id'])
+            gone.append(item['name'])
+            log(f'清理掉 Drive 上遗留的临时文件 {DRIVE_HOME}/tmp/{item["name"]}')
+    if not gone and not quiet:
+        log('Drive 上没有要清理的临时文件。')
+    return gone
+
+
+def stage_puts(drive, specs, threshold_mb, tmp_name, workdir):
+    """Send each big --put through Drive before any runtime exists, so the slow part burns no compute.
+
+    Returns (files still to send over the runtime's own file API, files for the runtime to pull from
+    Drive, which sit in the folder drive.tmp). A folder goes as one tar. Anything Drive refuses falls
+    back to the direct path, so a run never stops over Drive.
+    """
+    direct, pulls = [], []
+    for spec in specs:
+        files = local_files(spec)
+        size = sum(f.stat().st_size for f, _ in files)
+        if not threshold_mb or size < threshold_mb * 1e6:
+            direct += files
+            continue
+        why = drive.unavailable()
+        if why:
+            log(f'提醒：{why}，{size / 1e6:.0f} MB 只能走实例直传，按 0.2 MB/秒约 {size / 0.2e6 / 60:.0f} 分钟。')
+            direct += files
+            continue
+        local, _, remote = spec.partition(':')
+        src, remote = Path(local), remote or Path(local).name
+        try:
+            if src.is_file():
+                blob, pull = src, {'path': remote, 'unpack': False}
+            else:
+                blob = workdir / f'{len(pulls)}.tar'
+                with tarfile.open(blob, 'w') as tar:
+                    for f, arc in files:
+                        tar.add(f, arcname=arc, recursive=False)
+                pull = {'path': '.', 'unpack': True}
+            if drive.tmp is None:
+                drive.tmp = drive.mkdir(tmp_name, drive.folder(DRIVE_HOME, 'tmp'))
+            t = time.time()
+            meta = drive.upload(blob, posixpath.basename(remote) + ('.tar' if pull['unpack'] else ''), drive.tmp)
+            took = max(time.time() - t, 0.001)
+            log(f'Drive：{spec} 传完（{size / 1e6:.1f} MB，{took:.0f} 秒，{size / 1e6 / took:.1f} MB/秒），'
+                '实例开好后从 Drive 拉取。')
+            pulls.append(dict(pull, id=meta['id'], name=meta.get('name', blob.name), size=blob.stat().st_size,
+                              sha256=meta.get('sha256Checksum') or file_sha256(blob)))
+        except (Fail, ApiError) as e:
+            log(f'Drive 上传 {spec} 失败（{e}），改走实例直传。')
+            direct += files
+    return direct, pulls
+
+
+def drive_upload(auth, files, folder_name):
+    """Upload files into Drive/Claude 渲染/<folder_name>/; returns {name: link}."""
+    drive = Drive(auth)
+    why = drive.unavailable()
+    if why:
+        raise Fail(why + '，跳过 Drive。')
+    parent = drive.folder('Claude 渲染', folder_name)
+    links = {}
+    for f in files:
+        links[f.name] = drive.upload(f, f.name, parent).get('webViewLink')
         log(f'Drive：{f.name} → {links[f.name]}')
     return links
 
@@ -1320,6 +1511,15 @@ def cmd_doctor(_a):
         '：' + ', '.join(r['name'] for r in rts) if rts else ''))
     result = colab.mcp('list_runtimes', {}, timeout=60)
     log('MCP 端点可用' if result is not None else 'MCP 端点无回应')
+    drive = Drive(auth)
+    why = drive.unavailable()
+    if why:
+        log(f'Drive 不可用：{why}。大文件只能直传实例（约 0.2 MB/秒），也没有冷启动缓存；其他功能不受影响。')
+    else:
+        cached = drive.find(drive.folder(DRIVE_HOME, 'cache'))
+        log(f'Drive 可用：超过 5 MB 的 --put 先传 Drive；缓存 {len(cached)} 个文件'
+            f'（{sum(int(f.get("size", 0)) for f in cached) / 1e6:.0f} MB）' +
+            ('：' + ', '.join(f['name'] for f in cached) if cached else ''))
     return 0
 
 
@@ -1346,7 +1546,11 @@ def cmd_ls(_a):
 
 def cmd_sweep(a):
     mode = 'everything' if a.everything else 'mine' if a.all_mine else 'expired'
-    sweep(Colab(Auth()), mode)
+    auth = Auth()
+    sweep(Colab(auth), mode)
+    drive = Drive(auth)
+    if not drive.unavailable():
+        drive_sweep(drive, 'expired' if mode == 'expired' else 'mine')
     return 0
 
 
@@ -1393,6 +1597,10 @@ def main(argv=None):
                        help='产物超过它时，把最大的一组帧在实例上合成视频带回（默认 3000）')
         r.add_argument('--fps', type=float, default=24, help='合成视频用的帧率（默认 24）')
         r.add_argument('--drive', action='store_true', help='产物另传一份到 Google Drive「Claude 渲染」文件夹')
+        r.add_argument('--drive-put-mb', type=float, default=5,
+                       help='--put 的一项超过这么大就先传 Drive、实例再从 Drive 拉（默认 5；0 = 一律直传实例）')
+        r.add_argument('--no-drive-cache', action='store_true',
+                       help='实例不用 Drive 缓存（Blender、nvoptix.bin、中文字体每次都从公开地址下载）')
         r.add_argument('--no-sweep', action='store_true', help='开始前不清理过期遗留实例')
         r.add_argument('--parallel', action='store_true', help='已有任务在跑时仍然再开一台')
         r.add_argument('--wait-gpu', type=float, default=30,

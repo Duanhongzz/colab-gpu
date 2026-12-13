@@ -4,6 +4,7 @@ rescue after an error, estimate. Runs against mock_colab.py like test_colab_gpu.
     python3 -m unittest discover -s tests -v
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mock_colab  # noqa: E402
 from test_colab_gpu import DRIVER, DriverTest  # noqa: E402
 
 # Writes one file per frame of its segment, slowly enough to see segments go by.
@@ -310,6 +312,45 @@ class Estimate(Unattended):
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 2)
         self.assertIn('--frames', p.stderr)
+
+
+class StagedInDrive(Unattended):
+    """Big --put files staged in Drive must outlive every runtime that may still pull them."""
+
+    def big(self):
+        path = self.root / 'big.mov'
+        path.write_bytes(os.urandom(6_000_003))
+        return path
+
+    def staged(self):
+        return [k for k in mock_colab.drive_tree(self.state) if k.startswith('colab-gpu/tmp/')]
+
+    def test_detached_job_keeps_its_files_until_wait_ends_it(self):
+        big = self.big()
+        script = self.job('sleep 3\ncmp "$IN/big.mov" "$JOB/../../../big.mov" && echo same > "$OUT/r"\n')
+        p, s = self.run_driver(self.run_args(script, '--put', str(big), '--detach'))
+        self.assertEqual((p.returncode, s['state']), (0, 'running'), p.stdout)
+        self.assertEqual(len(self.staged()), 2, 'the staged folder and file must stay while the job runs')
+        p, w = self.drive('wait', s['job'])
+        self.assertEqual((p.returncode, w['state']), (0, 'done'), p.stdout)
+        self.assertEqual((self.root / 'out' / 'r').read_text(), 'same\n')
+        self.assertEqual(self.staged(), [])
+        self.assert_no_live_runtimes()
+
+    def test_replacement_runtime_pulls_the_staged_files_again(self):
+        big = self.big()
+        reclaim = ('cmp "$IN/big.mov" "$JOB/../../../big.mov" || exit 9\n'
+                   'if [ ! -e "$JOB/../reclaimed" ]; then\n'
+                   '  touch "$JOB/../reclaimed"\n'
+                   '  python3 -c "import os,urllib.request as u; u.urlopen(u.Request(\'http://\'+os.environ[\'TBE_RUNTIME_ADDR\']+\'/unassign\', data=b\'\'))"\n'
+                   '  sleep 30\nfi\n')
+        p, s = self.run_driver(self.run_args(self.frames_job(extra=reclaim), '--frames', '1-4', '--put', str(big),
+                                             '--segment-minutes', '0.001'))
+        self.assertEqual((p.returncode, s['state']), (0, 'done'), p.stdout)
+        self.assertEqual(s['restarts'], 1)
+        self.assertEqual(self.state.drive_media, ['big.mov', 'big.mov'])
+        self.assertEqual(self.staged(), [])
+        self.assert_no_live_runtimes()
 
 
 if __name__ == '__main__':

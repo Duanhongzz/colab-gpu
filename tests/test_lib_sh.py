@@ -1,15 +1,22 @@
-"""jobs/lib.sh and jobs/blender.sh with a fake curl: a bad checksum must stop the job before Blender runs.
+"""jobs/lib.sh, jobs/blender.sh and jobs/drive.py with a fake curl: a bad checksum must stop the job before
+Blender runs, and the Drive cache must only ever hand over a verified Blender.
 
     python3 -m unittest discover -s tests -v
 """
 import hashlib
 import io
+import json
 import os
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mock_colab  # noqa: E402
 
 JOBS = Path(__file__).resolve().parents[1] / 'jobs'
 VERSION = '9.9.1'
@@ -143,6 +150,95 @@ class BlenderBin(unittest.TestCase):
         p = subprocess.run(['python3', script], env=dict(env, ALLOW_CPU='1'), capture_output=True, text=True,
                            timeout=30)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
+class DriveCache(BlenderBin):
+    """Same fake blender.org, plus a mock Drive set up the way colab_gpu.py sets it up for a run.
+    Inherits every BlenderBin test, so a bad checksum must stop the job with Drive on as well."""
+
+    def setUp(self):
+        super().setUp()
+        self.server, self.state, base = mock_colab.serve(self.root / 'sandbox')
+        self.state.drive['cache-id'] = {'data': b'', 'meta': {
+            'id': 'cache-id', 'name': 'cache', 'parents': ['root'], 'createdTime': '0',
+            'mimeType': 'application/vnd.google-apps.folder'}}
+        ctl = self.root / 'job' / 'ctl'
+        ctl.mkdir()
+        (ctl / 'drive.json').write_text(json.dumps({'api': base, 'cache': 'cache-id', 'pull': []}))
+        (ctl / 'token.json').write_text(json.dumps({'api': base, 'access_token': 'mock-access'}))
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        super().tearDown()
+
+    def cached(self, name):
+        return [f for f in self.state.drive.values() if f['meta']['name'] == name]
+
+    def wait_cached(self, name):
+        for _ in range(100):
+            if self.cached(name):
+                return
+            time.sleep(0.1)
+        self.fail(f'{name} never reached the Drive cache: '
+                  + (self.root / 'job' / 'ctl' / 'drive-cache.log').read_text())
+
+    def drive_py(self, *args):
+        return subprocess.run([sys.executable, str(JOBS / 'drive.py'), *args], env=self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def wait_removed(self, path):
+        for _ in range(100):  # the background upload deletes its copy when done
+            if not path.exists():
+                return
+            time.sleep(0.1)
+        self.fail(f'{path} was never removed')
+
+    def test_good_checksum_returns_the_binary(self):
+        p = self.blender_bin()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.strip(), f'BIN={self.cache}/blender-{VERSION}-linux-x64/blender')
+        self.wait_removed(self.cache / TARBALL)
+
+    def test_first_runtime_fills_the_cache_and_the_next_uses_it(self):
+        p = self.blender_bin()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.wait_cached(TARBALL)
+        self.wait_removed(self.cache / TARBALL)
+        # A new runtime, and blender.org is down: the Drive copy is enough.
+        self.env.update(BLENDER_CACHE=str(self.root / 'cache2'), FAKE_TARBALL=str(self.root / 'missing'))
+        p = self.blender_bin()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('Drive 缓存', p.stderr)
+        self.assertEqual(self.state.drive_media, [TARBALL])
+        self.assertEqual(len(self.cached(TARBALL)), 1)
+
+    def test_a_cached_copy_with_the_wrong_checksum_is_never_used(self):
+        evil = b'not blender'
+        self.state.drive['evil'] = {'data': evil, 'meta': {
+            'id': 'evil', 'name': TARBALL, 'parents': ['cache-id'], 'createdTime': '1', 'size': str(len(evil)),
+            'sha256Checksum': hashlib.sha256(evil).hexdigest()}}
+        p = self.blender_bin()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.state.drive_media, [], 'the bad copy was downloaded')
+        self.assertTrue((self.cache / f'blender-{VERSION}-linux-x64' / 'blender').exists())
+
+    def test_put_and_get_round_trip(self):
+        src = self.root / 'nvoptix.bin'
+        src.write_bytes(os.urandom(70_000_003))  # several upload pieces
+        self.assertEqual(self.drive_py('put', 'nvoptix-1.bin', str(src)).returncode, 0)
+        self.assertEqual(self.drive_py('put', 'nvoptix-1.bin', str(src)).returncode, 0)
+        self.assertEqual(len(self.cached('nvoptix-1.bin')), 1, 'the same file is cached once')
+        dest = self.root / 'got' / 'nvoptix.bin'
+        p = self.drive_py('get', 'nvoptix-1.bin', str(dest))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(dest.read_bytes(), src.read_bytes())
+        self.assertEqual(self.drive_py('get', 'nvoptix-2.bin', str(dest)).returncode, 1)
+
+    def test_without_drive_it_says_so_and_does_nothing(self):
+        (self.root / 'job' / 'ctl' / 'drive.json').unlink()
+        self.assertEqual(self.drive_py('get', 'x', str(self.root / 'x')).returncode, 2)
+        self.assertEqual(self.drive_py('pull').returncode, 2)
 
 
 if __name__ == '__main__':

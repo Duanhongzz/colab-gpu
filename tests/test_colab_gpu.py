@@ -28,6 +28,7 @@ class DriverTest(unittest.TestCase):
         self.root = Path(os.path.realpath(self.tmp.name))
         self.server, self.state, self.base = mock_colab.serve(self.root, self.fail_accelerators)
         self.env = dict(os.environ, COLAB_GPU_API=self.base, COLAB_GPU_TOKEN_URI=self.base + '/token',
+                        COLAB_GPU_DRIVE=self.base,
                         COLAB_GPU_REMOTE_ROOT=str(self.root / 'content' / 'claude-jobs'),
                         COLAB_CLIENT_ID='1-id.apps.googleusercontent.com', COLAB_CLIENT_SECRET='GOCSPX-secret', COLAB_REFRESH_TOKEN='good-refresh',
                         COLAB_QUOTA_PROJECT='demo-project')
@@ -67,7 +68,7 @@ class HappyPath(DriverTest):
         (data / 'in.txt').write_text('uploaded\n')
         (data / 'big.in').write_bytes(os.urandom(70_000_001))  # nine upload chunks
         p, s = self.run_driver(self.run_args(script, '--put', f'{data}:data', '--env', 'GREETING=hello',
-                                             '--', 'one'))
+                                             '--drive-put-mb', '0', '--', 'one'))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(s['state'], 'done')
         self.assertEqual(s['spec'], 'L4/STANDARD')
@@ -205,7 +206,7 @@ class Failures(DriverTest):
         data.write_bytes(os.urandom(3 * colab_gpu.CHUNK + 5))
         script = self.job('stat -c %s "$IN/big.in" > "$OUT/size"\n'
                           'cmp "$IN/big.in" "$JOB/../../../big.in" && echo same >> "$OUT/size"\n')
-        p, s = self.run_driver(self.run_args(script, '--put', str(data)))
+        p, s = self.run_driver(self.run_args(script, '--put', str(data), '--drive-put-mb', '0'))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.state.dropped, 1)
         self.assertIn('整个文件重传', p.stdout)
@@ -219,6 +220,113 @@ class Failures(DriverTest):
             time.sleep(0.25)
         proc.kill()
         self.fail('job never started: ' + proc.communicate()[0])
+
+
+class ViaDrive(DriverTest):
+    """Big --put files go to Drive before the runtime exists, and the runtime pulls them from there."""
+
+    BIG = 6_000_001
+
+    def inputs(self):
+        data = self.root / 'scene'
+        (data / 'tex').mkdir(parents=True)
+        (data / 'scene.py').write_text('print(1)\n')
+        (data / 'tex' / 'wood.png').write_bytes(os.urandom(self.BIG))
+        (data / '__pycache__').mkdir()
+        (data / '__pycache__' / 'x.pyc').write_bytes(b'skip me')
+        single = self.root / 'assets.zip'
+        single.write_bytes(os.urandom(self.BIG + 1))
+        small = self.root / 'notes.txt'
+        small.write_text('small\n')
+        return data, single, small
+
+    def checks_job(self):
+        return self.job('cd "$IN"; find . -type f | sort > "$OUT/files"\n'
+                        'cmp my/scene/tex/wood.png "$JOB/../../../scene/tex/wood.png" && echo same >> "$OUT/files"\n'
+                        'cmp sub/assets.zip "$JOB/../../../assets.zip" && echo same >> "$OUT/files"\n')
+
+    def test_big_puts_travel_through_drive(self):
+        data, single, small = self.inputs()
+        p, s = self.run_driver(self.run_args(self.checks_job(), '--put', f'{data}:my/scene',
+                                             '--put', f'{single}:sub/assets.zip', '--put', str(small)))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((self.root / 'out' / 'files').read_text(),
+                         './my/scene/scene.py\n./my/scene/tex/wood.png\n./notes.txt\n./sub/assets.zip\nsame\nsame\n')
+        self.assertEqual(s['via_drive'], ['scene.tar', 'assets.zip'])
+        self.assertEqual(sorted(self.state.drive_media), ['assets.zip', 'scene.tar'])
+        self.assertLess(self.state.direct_bytes, 1_000_000, 'big files went over the slow path')
+        self.assertIn('MB/秒', p.stdout)
+        tree = mock_colab.drive_tree(self.state)
+        self.assertEqual(sorted(tree), ['colab-gpu', 'colab-gpu/cache', 'colab-gpu/tmp'], 'staged files left behind')
+        self.assert_no_live_runtimes()
+
+    def test_drive_is_staged_before_the_runtime_exists(self):
+        data, _, _ = self.inputs()
+        self.state.fail = {'L4', 'T4'}  # no GPU: the run ends before a runtime is ever made
+        p, s = self.run_driver(self.run_args(self.checks_job(), '--put', f'{data}:my/scene', '--wait-gpu', '0'))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('Drive：', p.stdout)
+        self.assertEqual(sorted(mock_colab.drive_tree(self.state)), ['colab-gpu', 'colab-gpu/cache', 'colab-gpu/tmp'])
+
+    def test_failing_job_still_cleans_drive(self):
+        _, single, _ = self.inputs()
+        p, s = self.run_driver(self.run_args(self.job('exit 4\n'), '--put', str(single)))
+        self.assertEqual((s['state'], s['exit_code']), ('failed', 4))
+        self.assertEqual(sorted(mock_colab.drive_tree(self.state)), ['colab-gpu', 'colab-gpu/cache', 'colab-gpu/tmp'])
+        self.assert_no_live_runtimes()
+
+    def test_upload_resumes_after_a_lost_response(self):
+        big = self.root / 'big.mov'
+        big.write_bytes(os.urandom(70_000_007))  # three 32 MB pieces
+        self.state.drive_drop_puts = 1
+        p, s = self.run_driver(self.run_args(self.job('cmp "$IN/big.mov" "$JOB/../../../big.mov"\n'),
+                                             '--put', str(big)))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.state.drive_drop_puts, 0)
+        self.assertEqual(s['via_drive'], ['big.mov'])
+
+    def test_pull_retries_a_failed_download(self):
+        _, single, _ = self.inputs()
+        self.state.drive_fail_media = 2
+        p, s = self.run_driver(self.run_args(self.job('cmp "$IN/assets.zip" "$JOB/../../../assets.zip"\n'),
+                                             '--put', str(single)))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.state.drive_media, ['assets.zip'] * 3)
+
+    def test_disabled_drive_falls_back_to_direct_upload(self):
+        _, single, _ = self.inputs()
+        self.state.drive_disabled = True
+        p, s = self.run_driver(self.run_args(self.job('cmp "$IN/assets.zip" "$JOB/../../../assets.zip"\n'
+                                                      'test ! -e "$JOB/ctl/drive.json"\n'), '--put', str(single)))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('启用 Google Drive API', p.stdout)
+        self.assertNotIn('via_drive', s)
+        self.assertGreater(self.state.direct_bytes, self.BIG)
+        self.assert_no_live_runtimes()
+
+    def test_runtime_gets_the_cache_folder(self):
+        p, s = self.run_driver(self.run_args(self.job('cp "$JOB/ctl/drive.json" "$OUT/"\n')))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        cfg = json.loads((self.root / 'out' / 'drive.json').read_text())
+        self.assertEqual(cfg['cache'], mock_colab.drive_tree(self.state)['colab-gpu/cache']['id'])
+        self.assertEqual(cfg['pull'], [])
+        self.assertNotIn('access_token', json.dumps(cfg))
+
+    def test_sweep_deletes_expired_staging_only(self):
+        drive = self.state
+        now_min = int(time.time() / 60)
+        ids = {}
+        for name, parent in (('colab-gpu', 'root'), ('tmp', 'colab-gpu'), (f'claude-d{now_min - 30}-aaaaaa', 'tmp'),
+                             (f'claude-d{now_min + 60}-bbbbbb', 'tmp')):
+            ids[name] = 'id-' + name
+            drive.drive[ids[name]] = {'data': b'', 'meta': {
+                'id': ids[name], 'name': name, 'parents': [ids.get(parent, parent)], 'createdTime': str(len(ids)),
+                'mimeType': 'application/vnd.google-apps.folder'}}
+        p = subprocess.run([sys.executable, str(DRIVER), 'sweep'], env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        left = sorted(mock_colab.drive_tree(self.state))
+        self.assertNotIn(f'colab-gpu/tmp/claude-d{now_min - 30}-aaaaaa', left)
+        self.assertIn(f'colab-gpu/tmp/claude-d{now_min + 60}-bbbbbb', left)
 
 
 class Fallback(DriverTest):
@@ -254,6 +362,7 @@ class Sweep(DriverTest):
         self.assertIn('SUBSCRIPTION_TIER_PRO', p.stdout)
         self.assertIn('L4/STANDARD', p.stdout)
         self.assertNotIn('mock-access', p.stdout)
+        self.assertIn('Drive 可用', p.stdout)
 
 
 class TokenRefresh(unittest.TestCase):

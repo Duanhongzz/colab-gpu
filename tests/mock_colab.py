@@ -1,4 +1,5 @@
-"""A small stand-in for the Colab API, its MCP endpoint, a runtime's Jupyter file API and
+"""A small stand-in for the Colab API, its MCP endpoint, a runtime's Jupyter file API, the parts
+of the Google Drive API this tool uses (files list/create/delete, resumable upload, alt=media) and
 Google's token endpoint, so colab_gpu.py can be tested end to end without a Google account.
 
 The "runtime" is this machine: execute_code runs the code in a local Python process, and the
@@ -6,8 +7,10 @@ file API reads and writes real paths under SANDBOX. Shapes follow the public dis
 (colaboratory.googleapis.com, v1beta) and the MCP tool descriptions.
 """
 import base64
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -39,6 +42,13 @@ class State:
         self.drop_chunk = None      # a chunk number: write it, then hang up without answering, once
         self.dropped = 0
         self.reject_unassign = False  # True: the runtime's own unassign service refuses, as if it were missing
+        self.drive = {}             # Drive file id -> {'meta': {...}, 'data': bytes}
+        self.drive_sessions = {}    # resumable upload id -> {'meta': {...}, 'size': int, 'data': bytearray}
+        self.drive_disabled = False  # True: Drive answers 403 SERVICE_DISABLED, as before the API is enabled
+        self.drive_media = []       # names of Drive files downloaded with alt=media, in order
+        self.drive_fail_media = 0   # answer the next N alt=media downloads with 500
+        self.drive_drop_puts = 0    # upload pieces to take in without answering, like a lost response
+        self.direct_bytes = 0       # file bytes written through the runtime's own file API
 
 
 def make_handler(state, base):
@@ -111,6 +121,8 @@ def make_handler(state, base):
                 return self.send(200, raw=b'', ctype='text/plain')
             if not self.authed():
                 return
+            if path.startswith(('/drive/v3/', '/upload/drive/v3/')):
+                return self.drive(method, path, q)
             if path == '/mcp' and method == 'POST':
                 return self.mcp(json.loads(self.body()))
             if path == '/v1beta/runtimespecs':
@@ -162,6 +174,93 @@ def make_handler(state, base):
                     op = {'name': op_name, 'done': True, 'response': rt}
                 state.ops[op_name] = op
             self.send(200, {'name': op_name, 'done': False})
+
+        # --- Drive -----------------------------------------------------------------------------
+        def drive(self, method, path, q):
+            if state.drive_disabled:
+                return self.send(403, {'error': {'code': 403, 'status': 'PERMISSION_DENIED', 'message': 'Google Drive '
+                                       'API has not been used in project demo before or it is disabled.',
+                                       'details': [{'@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                                                    'reason': 'SERVICE_DISABLED'}]}})
+            if path == '/upload/drive/v3/files' and method == 'POST' and 'upload_id' not in q:
+                sid = uuid.uuid4().hex
+                with state.lock:
+                    state.drive_sessions[sid] = {'meta': json.loads(self.body() or b'{}'), 'data': bytearray(),
+                                                 'fields': q.get('fields', [''])[0],
+                                                 'size': int(self.headers['x-upload-content-length'])}
+                return self.send(200, {}, headers={'location': f'{base}/upload/drive/v3/files?uploadType=resumable'
+                                                               f'&upload_id={sid}'})
+            if path == '/upload/drive/v3/files' and method == 'PUT':
+                return self.drive_chunk(q['upload_id'][0])
+            if path == '/drive/v3/files' and method == 'GET':
+                with state.lock:
+                    found = [f['meta'] for f in state.drive.values() if drive_match(f['meta'], q.get('q', [''])[0])]
+                found.sort(key=lambda m: m['createdTime'], reverse='desc' in q.get('orderBy', [''])[0])
+                fields = q.get('fields', [''])[0]
+                inner = fields[len('files('):-1] if fields.startswith('files(') else ''
+                return self.send(200, {'files': [only(m, inner) for m in found]})
+            if path == '/drive/v3/files' and method == 'POST':
+                return self.send(200, self.drive_add(json.loads(self.body()), b''))
+            fid = path[len('/drive/v3/files/'):]
+            with state.lock:
+                f = state.drive.get(fid)
+            if not path.startswith('/drive/v3/files/') or f is None:
+                return self.err(404, 'NOT_FOUND', 'File not found: ' + fid)
+            if method == 'DELETE':
+                with state.lock:
+                    doomed = [fid]
+                    while doomed:
+                        gone = doomed.pop()
+                        state.drive.pop(gone, None)
+                        doomed += [k for k, v in state.drive.items() if gone in v['meta'].get('parents', [])]
+                return self.send(204, raw=b'')
+            if method == 'GET' and q.get('alt') == ['media']:
+                with state.lock:
+                    state.drive_media.append(f['meta']['name'])
+                    fail = state.drive_fail_media > 0
+                    state.drive_fail_media -= fail
+                if fail:
+                    return self.err(500, 'INTERNAL', 'try again')
+                return self.send(200, raw=f['data'], ctype='application/octet-stream')
+            if method == 'GET':
+                return self.send(200, f['meta'])
+            self.err(405, 'METHOD', method)
+
+        def drive_chunk(self, sid):
+            with state.lock:
+                sess = state.drive_sessions.get(sid)
+            if sess is None:
+                return self.err(404, 'NOT_FOUND', 'no upload session')
+            rng = self.headers.get('content-range', '')
+            piece = self.body()
+            m = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', rng)
+            if m:
+                if int(m.group(1)) != len(sess['data']) or int(m.group(2)) - int(m.group(1)) + 1 != len(piece):
+                    return self.err(400, 'INVALID_ARGUMENT', 'bad content-range ' + rng)
+                sess['data'] += piece
+                with state.lock:
+                    drop = state.drive_drop_puts > 0 and len(sess['data']) < sess['size']
+                    state.drive_drop_puts -= drop
+                if drop:
+                    self.close_connection = True
+                    return
+            if len(sess['data']) < sess['size']:
+                return self.send(308, raw=b'', headers={'range': f'bytes=0-{len(sess["data"]) - 1}'}
+                                 if sess['data'] else None)
+            with state.lock:
+                state.drive_sessions.pop(sid, None)
+            return self.send(200, only(self.drive_add(sess['meta'], bytes(sess['data'])), sess['fields']))
+
+        def drive_add(self, meta, data):
+            fid = 'f' + uuid.uuid4().hex[:12]
+            meta = dict(meta, id=fid, size=str(len(data)), createdTime=datetime.now(timezone.utc).isoformat(),
+                        webViewLink=f'https://drive.example/{fid}')
+            meta.setdefault('mimeType', 'application/octet-stream')
+            if meta['mimeType'] != 'application/vnd.google-apps.folder':
+                meta['sha256Checksum'] = hashlib.sha256(data).hexdigest()
+            with state.lock:
+                state.drive[fid] = {'meta': meta, 'data': data}
+            return meta
 
         def mcp(self, msg):
             params = msg['params']
@@ -218,6 +317,8 @@ def make_handler(state, base):
                     return self.send(404, raw=b'no parent', ctype='text/plain')
                 data = base64.b64decode(model['content']) if model['format'] == 'base64' else model['content'].encode()
                 chunk = model.get('chunk')
+                with state.lock:
+                    state.direct_bytes += len(data)
                 with open(real, 'ab' if chunk not in (None, 1) else 'wb') as f:
                     f.write(data)
                 with state.lock:
@@ -244,6 +345,39 @@ def make_handler(state, base):
             self.send(405, raw=b'method', ctype='text/plain')
 
     return H
+
+
+def only(meta, fields):
+    """Drive answers with just the fields asked for (a few by default)."""
+    keep = fields.split(',') if fields else ['id', 'name', 'mimeType']
+    return {k: v for k, v in meta.items() if k in keep}
+
+
+def drive_match(meta, query):
+    """Enough of Drive's query language for this tool: clauses joined by `and`."""
+    for clause in filter(None, (c.strip() for c in query.split(' and '))):
+        m = re.fullmatch(r"(name|mimeType) = '((?:[^'\\]|\\.)*)'", clause)
+        if m:
+            if meta.get(m.group(1)) != re.sub(r'\\(.)', r'\1', m.group(2)):
+                return False
+        elif clause == 'trashed = false':
+            continue
+        elif re.fullmatch(r"'[^']+' in parents", clause):
+            if clause.split("'")[1] not in meta.get('parents', []):
+                return False
+        else:
+            raise ValueError('mock Drive does not understand ' + clause)
+    return True
+
+
+def drive_tree(state):
+    """{path: meta} of every file and folder in the mock Drive, paths from My Drive."""
+    by_id = {k: v['meta'] for k, v in state.drive.items()}
+
+    def path(meta):
+        parent = (meta.get('parents') or ['root'])[0]
+        return meta['name'] if parent not in by_id else path(by_id[parent]) + '/' + meta['name']
+    return {path(m): m for m in by_id.values()}
 
 
 def serve(sandbox, fail_accelerators=()):
