@@ -179,6 +179,7 @@ Claude 云端的后台命令最长 2 小时、回合结束后会被停：跟随�
 - 一部 1440 帧、1080p、16 采样的 EEVEE 成片：L4 每帧约 3.7 秒、T4 约 13 秒；首段着色器编译 L4 约 7 分钟、T4 约 13 分钟（现在有着色器缓存，下一台实例不用再编）。同样 1440 帧 L4 约 1.5 小时、7 个计算单元，T4 约 5.2 小时、9.4 个计算单元：**L4 又快又省**。长动画先 `estimate`；`--gpu L4,T4` 拿不到 L4 时会用 T4，预计要跑一个多小时的动画可以先只给 `--gpu L4`（工具自己等最多 `--wait-gpu 30` 分钟），还拿不到再加 T4。
 - EGL：Colab 镜像的 `/usr/share/glvnd/egl_vendor.d/` 里只有 `50_mesa.json`，驱动库在 `/usr/lib64-nvidia/`，`ldconfig` 找不到 `libEGL_nvidia.so.0`。只补 `10_nvidia.json`（不设 `__EGL_VENDOR_LIBRARY_FILENAMES`）渲染器就从 `llvmpipe (LLVM 20.1.2)` 变成 `NVIDIA L4/PCIe/SSE2`。Blender 的 `gpu.platform` 在无头模式下渲完第一帧才可用，所以检查放在第一帧之后。
 - 着色器缓存：驱动只用已存在的缓存目录（`__GL_SHADER_DISK_CACHE_PATH` 指向不存在的目录时等于关掉缓存）。40 个材质冷启动 36.7 秒、命中 1.4 秒、关掉缓存 46.4 秒；120 个材质 78 秒对 3 秒；打包解开后照样命中。Blender 的 `--gpu-compilation-subprocesses 8` 没有明显差别（35.3 秒）。
+- 端到端（L4，80 个材质的 EEVEE 场景按帧段跑 24 帧，两台实例先后跑）：第一台首段 60 秒（编译着色器）并把 32 MB 的缓存存进 Drive；第二台开机从 Drive 取缓存用 2 秒，首段 7 秒，日志里每段都是 `GPU_RENDERER NVIDIA Corporation | NVIDIA L4/PCIe/SSE2`。
 - 取回：实例文件接口每个文件约 1 秒开销（200 个 50 KB 的文件 3 分钟多），带宽本身约 12 MB/秒（100 MB 一个文件 8 秒）。所以一次取 8 个以上文件时先在实例上打成 tar（12 个文件含打包 6 秒）。
 
 ## 坑
