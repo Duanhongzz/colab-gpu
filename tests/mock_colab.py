@@ -53,6 +53,12 @@ class State:
         self.slow_files = 0.0       # seconds each download of a file under out/ takes, like a slow link
         self.refuse_delete = set()  # runtime names the API refuses to delete (403)
         self.mcp_fail = 0           # answer the next N execute_code calls with a 503 page, like a proxy hiccup
+        # Colab gives back a runtime in which no code ran through Colab for a while (about 25 minutes,
+        # measured 2026-12-13), however busy its GPU is; code the runtime runs in its own kernel does
+        # not count. None: never.
+        self.idle_reclaim = None    # seconds
+        self.kernel_activity = {}   # runtime name -> when code last ran in one of its kernels
+        self.kernel_runs = {}       # runtime name -> execute_code calls through MCP (what counts)
         # One-time setup (SETUP.md), for doctor --setup:
         self.client_id = '1-id.apps.googleusercontent.com'  # other client IDs get invalid_client
         self.scope = ('https://www.googleapis.com/auth/colaboratory '
@@ -207,6 +213,7 @@ def make_handler(state, base):
                                              'expireTime': datetime.fromtimestamp(time.time() + 3600, timezone.utc)
                                              .isoformat().replace('+00:00', 'Z')}}
                     state.runtimes[name] = rt
+                    state.kernel_activity[name] = time.time()
                     op = {'name': op_name, 'done': True, 'response': rt}
                 state.ops[op_name] = op
             self.send(200, {'name': op_name, 'done': False})
@@ -312,6 +319,9 @@ def make_handler(state, base):
             target = args.get('runtime') or args['session'].rsplit('/sessions/', 1)[0]
             with state.lock:
                 alive = target in state.runtimes
+                if alive:
+                    state.kernel_activity[target] = time.time()
+                    state.kernel_runs[target] = state.kernel_runs.get(target, 0) + 1
             if not alive:
                 return self.send(200, {'jsonrpc': '2.0', 'id': msg['id'], 'result': {
                     'content': [{'type': 'text', 'text': 'NOT_FOUND'}], 'isError': True}})
@@ -435,10 +445,25 @@ def drive_tree(state):
     return {path(m): m for m in by_id.values()}
 
 
+def reclaim_idle(state, server):
+    """Colab's side: give back runtimes in which no code ran through MCP for state.idle_reclaim seconds."""
+    while server.socket.fileno() != -1:  # until server_close()
+        time.sleep(0.1)
+        with state.lock:
+            if state.idle_reclaim is None:
+                continue
+            for name in list(state.runtimes):
+                if time.time() - state.kernel_activity.get(name, 0) > state.idle_reclaim:
+                    del state.runtimes[name]
+                    state.deleted.append(name)
+                    state.deleted_by[name] = 'colab-idle'
+
+
 def serve(sandbox, fail_accelerators=()):
     state = State(os.path.realpath(sandbox), fail_accelerators)
     server = ThreadingHTTPServer(('127.0.0.1', 0), None)
     base = f'http://127.0.0.1:{server.server_address[1]}'
     server.RequestHandlerClass = make_handler(state, base)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=reclaim_idle, args=(state, server), daemon=True).start()
     return server, state, base

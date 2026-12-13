@@ -49,6 +49,8 @@ DRIVE_HOME = 'colab-gpu'  # Drive folder: tmp/ for staged --put files, cache/ fo
 DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file'
 FOLDER_MIME = 'application/vnd.google-apps.folder'
 CHUNK = 8 << 20           # bytes of file data per upload request: ~40 s at the measured 0.2 MB/s
+KEEPALIVE_SECONDS = 240   # how often run/wait run code on the runtime over MCP: Colab reclaims it ~25 minutes
+IDLE_RECLAIM_MINUTES = 20  # after code last ran through Colab (21-26 measured); this leaves a margin
 MAX_GRACE_MINUTES = 45    # the heartbeat token must outlive the grace period, and Google's last 60 minutes
 GRPC = {3: 'INVALID_ARGUMENT', 4: 'DEADLINE_EXCEEDED', 5: 'NOT_FOUND', 6: 'ALREADY_EXISTS',
         7: 'PERMISSION_DENIED', 8: 'RESOURCE_EXHAUSTED', 9: 'FAILED_PRECONDITION', 13: 'INTERNAL',
@@ -754,23 +756,28 @@ class Attachment:
         self.status = {}
         self.encoded = None
         self.last_beat = 0.0
+        self.last_kernel_ping = 0.0  # `wait` may come long after the last ping: ping first thing
 
     def beat_every(self):
         return min(60, self.grace / 3)
 
     @contextlib.contextmanager
     def keepalive(self):
-        """Keep the heartbeat going during a long fetch or encode: in attached mode the agent deletes
-        the runtime after grace_seconds without one, even when the job is over and outputs are pending."""
+        """Keep the heartbeat (and the kernel keep-alive) going during a long fetch or encode: in attached
+        mode the agent deletes the runtime after grace_seconds without one, and Colab reclaims it after
+        ~25 minutes without code, even when the job is over and outputs are pending."""
         stop = threading.Event()
 
         def loop():
-            while not stop.wait(max(0.2, self.beat_every() - (time.time() - self.last_beat))):
+            every = self.config.get('keepalive_seconds', KEEPALIVE_SECONDS) or 3600
+            while not stop.wait(max(0.2, min(self.beat_every() - (time.time() - self.last_beat),
+                                             every - (time.time() - self.last_kernel_ping)))):
                 if time.time() - self.last_beat >= self.beat_every():
                     try:
                         self.heartbeat()
                     except Exception as e:  # noqa: BLE001 - a missed beat is retried; never kill the fetch
                         log(f'心跳失败（稍后再试）：{e}')
+                self.keep_kernel_busy()
         t = threading.Thread(target=loop, daemon=True)
         t.start()
         try:
@@ -786,6 +793,21 @@ class Attachment:
             'quota_project': self.auth.quota}).encode())
         self.rt.put(f'{self.job}/ctl/heartbeat', str(time.time()).encode())
         self.last_beat = time.time()
+
+    def keep_kernel_busy(self):
+        """Colab gives a runtime back after about 25 minutes in which no code ran in its kernel through
+        Colab, however busy the job keeps the GPU: the job runs in a process of its own, and neither file
+        transfers nor code the runtime runs in its own kernel count (measured 2026-12-13). Code run
+        through Colab's MCP endpoint does count, so run `pass` that way every few minutes, on this
+        job's own runtime only."""
+        every = self.config.get('keepalive_seconds', KEEPALIVE_SECONDS)
+        if not every or time.time() - self.last_kernel_ping < every:
+            return
+        self.last_kernel_ping = time.time()
+        try:
+            self.colab.mcp('execute_code', {'runtime': self.config['runtime'], 'code': 'pass'}, timeout=120)
+        except Exception as e:  # noqa: BLE001 - try again next round
+            log(f'保活失败（稍后再试）：{e}')
 
     def read_status(self):
         raw = self.rt.read(f'{self.job}/ctl/status.json')
@@ -812,6 +834,7 @@ class Attachment:
                     self.heartbeat()
                 chunk = self.rt.read(f'{self.job}/job.log', offset) or b''
                 status = self.read_status()
+                self.keep_kernel_busy()
                 if any(s['state'] == 'done' and (s['start'], s['end']) not in self.credited
                        for s in status.get('segments', [])):
                     self.fetch(lenient=True)  # a file that fails now is fetched on a later round
@@ -1119,6 +1142,7 @@ def start_job(a, colab, auth, guard, ledger, out_dir, summary, command, uploads,
         rt.mkdir(posixpath.join(job, sub))
     config = {'cmd': command, 'runtime': name, 'max_seconds': max_s, 'grace_seconds': grace,
               'hard_seconds': max_s + keep, 'tick_seconds': a.tick, 'env': dict(a.env),
+              'keepalive_seconds': a.keepalive,
               'detached': a.detached, 'keep_seconds': keep, 'limit_state': limit_state,
               'frames': {'todo': frame_ranges(frames), 'first': a.first_frames,
                          'target_seconds': a.segment_minutes * 60,
@@ -1214,6 +1238,7 @@ def see_through(att, guard, summary, until):
         if status is None:
             summary['state'] = 'running'
             summary['next'] = f'{me()} wait {att.rid}'
+            note_reclaim(att, summary)
             return
         summary.update(state=status['state'], exit_code=status.get('exit_code'))
         att.fetch()
@@ -1226,6 +1251,15 @@ def see_through(att, guard, summary, until):
         raise
     if detached:
         guard.names.append(att.config['runtime'])  # outputs are home: now it may go
+
+
+def note_reclaim(att, summary):
+    """A detached job left running: nobody runs code on its runtime now, so Colab reclaims it as idle
+    unless a `wait` attaches before then. Say by when."""
+    last = att.last_kernel_ping or att.meta.get('launched') or time.time()
+    summary['reclaim_after'] = local_time(last + IDLE_RECLAIM_MINUTES * 60)
+    log(f'没人接上时，Colab 大约 {summary["reclaim_after"][11:16]} 起会把实例当空闲收回（任务没跑完也一样）：'
+        f'在那之前跑 `{summary["next"]}`，并让它一直跑着。')
 
 
 def local_time(epoch):
@@ -1430,6 +1464,7 @@ def cmd_run(a):
                     guard.names.remove(att.config['runtime'])
                     summary['next'] = f'{me()} wait {att.rid}'
                     log(f'已脱离：任务在实例上接着跑。接上看进度、取产物、删实例：{summary["next"]}')
+                    note_reclaim(att, summary)
                 else:
                     if a.detached:
                         guard.names.remove(att.config['runtime'])
@@ -2056,6 +2091,7 @@ def main(argv=None):
         r.add_argument('--poll', type=float, default=15, help=argparse.SUPPRESS)
         r.add_argument('--report', type=float, default=60, help=argparse.SUPPRESS)
         r.add_argument('--tick', type=float, default=10, help=argparse.SUPPRESS)
+        r.add_argument('--keepalive', type=float, default=KEEPALIVE_SECONDS, help=argparse.SUPPRESS)
         r.add_argument('--stall-seconds', type=float, default=150, help=argparse.SUPPRESS)
         r.add_argument('args', nargs=argparse.REMAINDER, help='-- 之后：传给 --script 的参数')
 
