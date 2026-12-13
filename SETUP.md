@@ -36,7 +36,7 @@ python3 /opt/colab-gpu/colab_gpu.py doctor --setup
 
 1. 确认顶部选的是第 1 步的项目。
 2. 打开 [Colab API](https://console.cloud.google.com/apis/library/colaboratory.googleapis.com) 页面，点「启用」。
-3. 想把产物另存到 Google Drive（`run --drive`）的话，再打开 [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com)，同样点「启用」。不用 Drive 可以跳过。
+3. 再打开 [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com)，同样点「启用」。建议开：大文件先传 Drive 再由实例拉取（比直传实例快几十倍），Blender、驱动文件和字体也缓存在 Drive 里，`run --drive` 也要用它。不开也能跑，只是慢。工具只能看到它自己建的文件。
 
 **做对了的样子：**按钮变成「管理」，页面显示「API 已启用」。
 
@@ -95,7 +95,7 @@ python3 /opt/colab-gpu/colab_gpu.py doctor --setup
    https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/drive.file
    ```
 
-   不用 Drive 的话只填第一个。
+   建议两个都填。不想让工具碰 Drive 的话只填第一个，这时大文件只能直传实例，会很慢。
 4. 点「Authorize APIs」，用订阅 Colab 的账号登录。看到「Google 尚未验证此应用」时，点「高级」→「转至 …（不安全）」。这是你自己的应用，可以放心。
 5. 权限页上**勾选所有复选框**（尤其是 Colab 那一项），点「继续」。
 6. 回到 Playground 后，在 Step 2 点「Exchange authorization code for tokens」。

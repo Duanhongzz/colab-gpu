@@ -38,7 +38,7 @@ Write down the **Project ID**. It is `COLAB_QUOTA_PROJECT`.
 
 1. Make sure the project from step 1 is selected at the top.
 2. Open the [Colab API](https://console.cloud.google.com/apis/library/colaboratory.googleapis.com) page and click **Enable**.
-3. To also save outputs to Google Drive (`run --drive`), open the [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com) page and click **Enable** there too. Skip this if you do not need Drive.
+3. Open the [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com) page and click **Enable** there too. Recommended: large files go to Drive first and the runtime pulls them from there (dozens of times faster than uploading to the runtime directly), Blender, driver files and fonts are cached in Drive, and `run --drive` needs it. Without it everything still works, only slower. The tool can only see files it created itself.
 
 **When it worked:** the button changes to **Manage** and the page says the API is enabled.
 
@@ -97,7 +97,7 @@ The client ID is `COLAB_CLIENT_ID` and the client secret is `COLAB_CLIENT_SECRET
    https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/drive.file
    ```
 
-   Enter only the first one if you do not need Drive.
+   Entering both is recommended. If you do not want the tool to use Drive, enter only the first one; large files then go straight to the runtime, which is slow.
 4. Click **Authorize APIs** and sign in with the account that has the Colab subscription. When you see **Google hasn't verified this app**, click **Advanced**, then **Go to … (unsafe)**. It is your own app, so this is fine.
 5. On the permissions page, **tick every checkbox** (above all the Colab one) and click **Continue**.
 6. Back in the Playground, click **Exchange authorization code for tokens** under Step 2.

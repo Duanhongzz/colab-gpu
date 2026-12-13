@@ -104,7 +104,7 @@ class Setup(DriverTest):
         self.assert_stuck('第 6 步', 'colaboratory')
 
     def test_colab_api_not_enabled(self):
-        self.state.disabled = {'colab'}
+        self.state.colab_disabled = True
         self.assert_stuck('第 2 步', 'SERVICE_DISABLED')
 
     def test_quota_project_not_usable(self):
@@ -122,10 +122,17 @@ class Setup(DriverTest):
         self.assertIn('没有付费档', out)
 
     def test_drive_api_off_is_only_a_warning(self):
-        self.state.disabled = {'drive'}
+        self.state.drive_disabled = True
         out = self.setup_check(0)
-        self.assertIn('只影响 --drive', out)
-        self.assertIn('Google Drive API', out)
+        self.assertIn('不开也能跑', out)
+        self.assertIn('第 2 步也启用 Google Drive API', out)
+
+    def test_token_without_drive_scope_is_only_a_warning(self):
+        self.state.scope = 'https://www.googleapis.com/auth/colaboratory'
+        out = self.setup_check(0)
+        self.assertIn('没有 drive.file', out)
+        self.assertIn('第 6 步', out)
+        self.assertEqual(self.state.drive_media, [])
 
 
 if __name__ == '__main__':
