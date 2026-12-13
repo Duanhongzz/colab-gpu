@@ -31,7 +31,7 @@ class DriverTest(unittest.TestCase):
                         COLAB_GPU_DRIVE=self.base,
                         COLAB_GPU_REMOTE_ROOT=str(self.root / 'content' / 'claude-jobs'),
                         COLAB_CLIENT_ID='1-id.apps.googleusercontent.com', COLAB_CLIENT_SECRET='GOCSPX-secret', COLAB_REFRESH_TOKEN='good-refresh',
-                        COLAB_QUOTA_PROJECT='demo-project')
+                        COLAB_QUOTA_PROJECT='demo-project', COLAB_GPU_STATE=str(self.root / 'state.json'))
 
     def tearDown(self):
         self.server.shutdown()

@@ -49,6 +49,10 @@ class State:
         self.drive_fail_media = 0   # answer the next N alt=media downloads with 500
         self.drive_drop_puts = 0    # upload pieces to take in without answering, like a lost response
         self.direct_bytes = 0       # file bytes written through the runtime's own file API
+        self.truncate_files = {}    # file name -> N: the next N downloads of it stop halfway (IncompleteRead)
+        self.slow_files = 0.0       # seconds each download of a file under out/ takes, like a slow link
+        self.refuse_delete = set()  # runtime names the API refuses to delete (403)
+        self.mcp_fail = 0           # answer the next N execute_code calls with a 503 page, like a proxy hiccup
         # One-time setup (SETUP.md), for doctor --setup:
         self.client_id = '1-id.apps.googleusercontent.com'  # other client IDs get invalid_client
         self.scope = ('https://www.googleapis.com/auth/colaboratory '
@@ -174,6 +178,8 @@ def make_handler(state, base):
                         rt = state.runtimes.get(name)
                         return self.send(200, rt) if rt else self.err(404, 'NOT_FOUND', name)
                     if method == 'DELETE':
+                        if name in state.refuse_delete:
+                            return self.err(403, 'PERMISSION_DENIED', 'not allowed')
                         if name in state.runtimes:
                             del state.runtimes[name]
                             state.deleted.append(name)
@@ -294,6 +300,11 @@ def make_handler(state, base):
 
         def mcp(self, msg):
             params = msg['params']
+            with state.lock:
+                fail = params['name'] == 'execute_code' and state.mcp_fail > 0
+                state.mcp_fail -= fail
+            if fail:
+                return self.send(503, raw=b'<html>Service Unavailable</html>', ctype='text/html')
             if params['name'] != 'execute_code':
                 return self.send(200, {'jsonrpc': '2.0', 'id': msg['id'], 'result': {
                     'content': [{'type': 'text', 'text': '{}'}], 'isError': False}})
@@ -331,6 +342,20 @@ def make_handler(state, base):
                     return self.send(404, raw=b'no file', ctype='text/plain')
                 with open(real, 'rb') as f:
                     data = f.read()
+                with state.lock:
+                    cut = state.truncate_files.get(os.path.basename(real), 0) > 0
+                    if cut:
+                        state.truncate_files[os.path.basename(real)] -= 1
+                if cut:  # promise the whole file, send half, hang up
+                    self.send_response(200)
+                    self.send_header('content-type', 'application/octet-stream')
+                    self.send_header('content-length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data[:len(data) // 2])
+                    self.close_connection = True
+                    return
+                if state.slow_files and '/out/' in real:
+                    time.sleep(state.slow_files)
                 rng = self.headers.get('range')
                 if rng:
                     start = int(rng.split('=')[1].split('-')[0])

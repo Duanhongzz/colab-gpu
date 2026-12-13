@@ -12,6 +12,7 @@ Exit status: 0 done, 1 failed or not in the cache, 2 Drive is not set up for thi
 Standard library only.
 """
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -97,8 +98,8 @@ def download(api, fid, dest, size=None, sha256=None, tries=4):
                     f.write(block)
                     h.update(block)
                     got += len(block)
-        except (OSError, ValueError) as e:
-            say(f'从 Drive 下载第 {attempt + 1} 次失败：{e}')
+        except (OSError, ValueError, http.client.HTTPException) as e:  # IncompleteRead is not an OSError
+            say(f'从 Drive 下载第 {attempt + 1} 次失败：{type(e).__name__}: {e}')
             continue
         if size is not None and got != int(size) or sha256 and h.hexdigest() != sha256:
             say(f'从 Drive 下载的文件校验不对（{got} 字节，sha256 {h.hexdigest()[:12]}…），重下')
@@ -125,8 +126,14 @@ def cached(cfg, name):
 
 
 def cmd_pull(cfg):
+    """Pull each staged file once per runtime. A frame job runs this before every segment: the marker
+    keeps later segments off Drive, so they neither download again nor need a fresh token (a detached
+    job gets no heartbeat, and the token it was given expires within the hour)."""
     inbox = os.environ.get('IN') or os.path.join(JOB, 'in')
     for item in cfg.get('pull', []):
+        mark = os.path.join(CTL, 'pulled-' + item['id'])
+        if os.path.exists(mark):
+            continue
         t = time.time()
         target = os.path.normpath(os.path.join(inbox, item['path']))
         blob = os.path.join(JOB, 'ctl', 'pull-' + item['id']) if item['unpack'] else target
@@ -140,6 +147,7 @@ def cmd_pull(cfg):
                 except TypeError:  # Python before 3.12 has no extraction filters
                     tar.extractall(target)
             os.remove(blob)
+        open(mark, 'w').close()
         took = max(time.time() - t, 0.001)
         say(f'从 Drive 拉取 {item["name"]}（{int(item["size"]) / 1e6:.1f} MB，{took:.1f} 秒）')
     return 0
@@ -179,7 +187,7 @@ def cmd_put(cfg, name, src, remove=False):
                     raw = r.read()
                     if status >= 400:
                         raise OSError(f'HTTP {status}: {raw[:200]!r}')
-                except OSError as e:
+                except (OSError, http.client.HTTPException) as e:
                     failures += 1
                     if failures > 5:
                         raise
@@ -217,7 +225,7 @@ def main(argv):
         return cmd_put(cfg, argv[1], argv[2], '--remove' in argv[3:])
     except NotSetUp:
         return 2
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, http.client.HTTPException) as e:
         say(f'Drive {argv[0]} 出错：{type(e).__name__}: {e}')
         return 1
 

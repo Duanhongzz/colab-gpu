@@ -22,10 +22,12 @@ import time
 import urllib.error
 import urllib.request
 
+STARTED = time.time()
 JOB = sys.argv[1]
 CTL = os.path.join(JOB, 'ctl')
 CONFIG = json.load(open(os.path.join(CTL, 'config.json')))
 TICK = CONFIG.get('tick_seconds', 10)
+CURRENT = {'proc': None}  # the job's process, for the crash guard
 
 
 def write_status(**fields):
@@ -37,8 +39,11 @@ def write_status(**fields):
 
 
 def note(msg):
-    with open(os.path.join(CTL, 'agent.log'), 'a') as f:
-        f.write(time.strftime('%H:%M:%S ') + msg + '\n')
+    try:
+        with open(os.path.join(CTL, 'agent.log'), 'a') as f:
+            f.write(time.strftime('%H:%M:%S ') + msg + '\n')
+    except OSError:  # a full disk must not stop the self-delete that comes after a note
+        pass
 
 
 def mtime(name):
@@ -139,7 +144,7 @@ class Segments:
 
 
 def main():
-    started = time.time()
+    started = STARTED
     env = dict(os.environ, **CONFIG.get('env', {}))
     env.update(JOB=JOB, IN=os.path.join(JOB, 'in'), OUT=os.path.join(JOB, 'out'), LIB=os.path.join(JOB, 'lib'),
                PYTHONUNBUFFERED='1')
@@ -165,6 +170,7 @@ def main():
             log.write(f'\n== 帧 {s}-{e}\n'.encode())
         proc = subprocess.Popen(['bash', '-c', cmd], cwd=JOB, env=seg_env, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        CURRENT['proc'] = proc
         note(f'job started pid={proc.pid}' + (f' frames {seg["start"]}-{seg["end"]}' if frames else ''))
         return True
 
@@ -226,5 +232,21 @@ def main():
         time.sleep(TICK)
 
 
+def crashed(exc):
+    """The agent itself failed (a full disk, a bad config...). Nobody may be watching a detached job,
+    so keep the last line of defence: let the job run to the hard deadline, as it would have, then
+    stop it and give the runtime back. Never earlier, so a crash costs no outputs a wait could fetch."""
+    note(f'agent crashed: {type(exc).__name__}: {exc}')
+    time.sleep(max(0, STARTED + CONFIG.get('hard_seconds', 12 * 3600) - time.time()))
+    try:
+        stop(CURRENT['proc'])
+    except Exception:
+        pass
+    delete_runtime('agent crashed; hard deadline passed')
+
+
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception as exc:  # noqa: BLE001 - see crashed()
+        crashed(exc)
