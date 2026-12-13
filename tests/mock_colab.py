@@ -49,6 +49,14 @@ class State:
         self.drive_fail_media = 0   # answer the next N alt=media downloads with 500
         self.drive_drop_puts = 0    # upload pieces to take in without answering, like a lost response
         self.direct_bytes = 0       # file bytes written through the runtime's own file API
+        # One-time setup (SETUP.md), for doctor --setup:
+        self.client_id = '1-id.apps.googleusercontent.com'  # other client IDs get invalid_client
+        self.scope = ('https://www.googleapis.com/auth/colaboratory '
+                      'https://www.googleapis.com/auth/drive.file')
+        self.colab_disabled = False  # True: the Colab API answers 403 SERVICE_DISABLED (Drive: drive_disabled)
+        self.quota_projects = None  # a set: any other x-goog-user-project gets 403 USER_PROJECT_DENIED
+        self.tier = 'SUBSCRIPTION_TIER_PRO'
+        self.specs = SPECS
 
 
 def make_handler(state, base):
@@ -79,6 +87,23 @@ def make_handler(state, base):
                 return False
             return True
 
+        def refused(self):
+            """Answer like Google when the Colab API is off in the quota project, or the project is not usable."""
+            if state.colab_disabled:
+                self.send(403, {'error': {'code': 403, 'status': 'PERMISSION_DENIED',
+                                          'message': 'Colab API has not been used in project before or it is disabled.',
+                                          'details': [{'@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                                                       'reason': 'SERVICE_DISABLED'}]}})
+                return True
+            project = self.headers.get('x-goog-user-project')
+            if state.quota_projects is not None and project not in state.quota_projects:
+                self.send(403, {'error': {'code': 403, 'status': 'PERMISSION_DENIED',
+                                          'message': 'Caller does not have required permission to use project.',
+                                          'details': [{'@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                                                       'reason': 'USER_PROJECT_DENIED'}]}})
+                return True
+            return False
+
         # --- routing -------------------------------------------------------------------------
         def do_GET(self):
             self.route('GET')
@@ -99,13 +124,16 @@ def make_handler(state, base):
                 form = parse_qs(self.body().decode())
                 with state.lock:
                     state.token_requests += 1
+                if form.get('client_id') != [state.client_id]:
+                    return self.send(401, {'error': 'invalid_client', 'error_description': 'The OAuth client was not found.'})
                 if form.get('client_secret') != ['GOCSPX-secret']:
                     return self.send(401, {'error': 'invalid_client', 'error_description': 'The provided client secret is invalid.'})
-                if form.get('refresh_token') != ['good-refresh']:
+                if form.get('refresh_token') == ['1//playground-refresh']:  # issued to the Playground's own client
+                    return self.send(401, {'error': 'unauthorized_client', 'error_description': 'Unauthorized'})
+                if form.get('refresh_token') not in (['good-refresh'], ['1//good-refresh']):
                     return self.send(400, {'error': 'invalid_grant', 'error_description': 'Token has been expired or revoked.'})
                 return self.send(200, {'access_token': 'mock-access', 'expires_in': 3599, 'token_type': 'Bearer',
-                                       'scope': 'https://www.googleapis.com/auth/colaboratory '
-                                                'https://www.googleapis.com/auth/drive.file'})
+                                       'scope': state.scope})
             if path.startswith('/rt/'):
                 return self.runtime_files(method, path, q)
             if path.startswith('/tbe/') and method == 'POST':
@@ -123,12 +151,14 @@ def make_handler(state, base):
                 return
             if path.startswith(('/drive/v3/', '/upload/drive/v3/')):
                 return self.drive(method, path, q)
+            if self.refused():
+                return
             if path == '/mcp' and method == 'POST':
                 return self.mcp(json.loads(self.body()))
             if path == '/v1beta/runtimespecs':
-                return self.send(200, {'runtimeSpecs': SPECS})
+                return self.send(200, {'runtimeSpecs': state.specs})
             if path == '/v1beta/subscription':
-                return self.send(200, {'name': 'subscription', 'tier': 'SUBSCRIPTION_TIER_PRO'})
+                return self.send(200, {'name': 'subscription', 'tier': state.tier})
             if path == '/v1beta/runtimes' and method == 'GET':
                 with state.lock:
                     return self.send(200, {'runtimes': list(state.runtimes.values())} if state.runtimes else {})

@@ -1,3 +1,5 @@
+中文 | [English](README.en.md)
+
 # colab-gpu：在 Claude 云端借 Colab 显卡
 
 Claude Code 云端会话没有显卡。这个工具用 Google 官方的 [Colab API](https://developers.google.com/colab/api/reference/rest)（`colaboratory.googleapis.com`，v1beta）和它的 [MCP 端点](https://developers.google.com/colab/api/reference/mcp)，按需开一台 Colab GPU 实例，跑完 Blender / ffmpeg 任务，取回产物，**然后一定销毁实例**。只用 Python 标准库，不装依赖。
@@ -39,13 +41,7 @@ Claude Code 云端会话没有显卡。这个工具用 Google 官方的 [Colab A
 
 ### 一次性设置（人做，约 15 分钟）
 
-1. 在 [Google Cloud 控制台](https://console.cloud.google.com/) 新建一个项目，记下 Project ID。
-2. 在这个项目里启用 [Colab API](https://console.cloud.google.com/apis/library/colaboratory.googleapis.com) 和 [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com)（Drive 用来中转大文件、缓存下载和另存产物；不启用也能跑，只是慢）。
-3. Google Auth Platform → 品牌：填应用名、支持邮箱、应用首页、隐私政策链接和授权网域（不填的话「发布应用」按钮是灰的）。
-4. 受众群体：用户类型选「外部」，把自己加为测试用户，然后**发布为正式版**。留在「测试」状态的话，refresh token 7 天就失效。品牌验证没通过不影响自己用（授权时会看到「未经验证」提示，点「高级 → 继续」）。
-5. 客户端：新建「Web 应用」类型的 OAuth 客户端，已获授权的重定向 URI 填 `https://developers.google.com/oauthplayground`，记下客户端 ID 和密钥。
-6. 打开 [OAuth Playground](https://developers.google.com/oauthplayground)，右上角齿轮里勾「Use your own OAuth credentials」，填上一步的 ID 和密钥；scope 填 `https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/drive.file`，授权后换出 refresh token。**结果页不要截图或发进聊天**，里面有明文密钥和令牌。
-7. 把 4 个值填进 Claude 云端环境的环境变量，并在开机脚本里加上面那一行。新开的会话才生效。
+按 [SETUP.md](SETUP.md)（英文 [SETUP.en.md](SETUP.en.md)）一步步做：新建 Google Cloud 项目、启用 Colab API 和 Google Drive API、发布 OAuth 应用、建客户端、在 OAuth Playground 换出 refresh token、填进云端环境。做的过程中随时可以运行 `python3 /opt/colab-gpu/colab_gpu.py doctor --setup`：它检查做到了哪一步，卡住时指出是第几步、怎么改，不显示任何凭据。
 
 撤销：到 [Google 账号 → 第三方应用和服务](https://myaccount.google.com/connections) 删掉这个应用的连接，所有令牌立即失效。
 
@@ -55,6 +51,7 @@ Claude Code 云端会话没有显卡。这个工具用 Google 官方的 [Colab A
 
 ```bash
 G=/opt/colab-gpu
+python3 $G/colab_gpu.py doctor --setup   # 第一次用：一次性设置还差哪一步
 python3 $G/colab_gpu.py doctor      # 凭据、订阅档位、能用哪些卡、有没有遗留实例
 python3 $G/colab_gpu.py run --name probe --gpu L4,T4 --script $G/jobs/probe.sh   # 第一次用先体检
 python3 $G/colab_gpu.py estimate …  # 试渲几帧，报预计分钟数和计算单元
@@ -135,7 +132,7 @@ python3 $G/colab_gpu.py run --name film --gpu L4,T4 --put tools/my-film:my-film 
 
 | 情况 | 代理怎么做 |
 | --- | --- |
-| 缺环境变量、`invalid_grant`、`invalid_client`、令牌没有 colaboratory 授权 | **找人**：请人到云端环境里填好或换新的值（不要让人把值发进聊天），然后停下，不拿 CPU 结果冒充。 |
+| 缺环境变量、`invalid_grant`、`invalid_client`、令牌没有 colaboratory 授权 | **找人**：先跑 `doctor --setup`，把它指出的 SETUP.md 第几步告诉人，请人到云端环境里填好或换新的值（不要让人把值发进聊天），然后停下，不拿 CPU 结果冒充。 |
 | `cleanup` 里有 `UNCONFIRMED` | 马上 `cancel <任务>`（`SUMMARY` 的 `job`），再 `ls` 确认；**告诉人**哪个实例可能还在扣计算单元。 |
 | 凭据被自动纠正的提醒（多了引号、`&scope=…`） | 照常用，回复里顺带提醒人有空去改。 |
 | 预计在 `COLAB_MAX_CU` 以内 | 直接跑，不用问。 |
@@ -186,6 +183,10 @@ Claude 云端的后台命令最长 2 小时、回合结束后会被停：跟随�
 python3 -m unittest discover -s tests -v
 ```
 
-`tests/mock_colab.py` 按公开的接口文档模拟 Colab API、MCP、实例文件接口、实例本机的 unassign 服务、Google Drive（列文件、建文件夹、断点续传、下载、删除）和 Google 令牌接口，"实例"就是本机进程。`tests/test_colab_gpu.py` 覆盖：正常取回（含 70 MB 分块上传和下载）、分块上传丢回应、只取部分文件、任务报错、超时、SIGTERM、调度脚本被 SIGKILL 后实例自毁、自删持续重试、心跳令牌提前换新、宽限期上限、换卡、不合格的卡不申请、清理只动过期的本工具实例、凭据错误和粘贴错误、doctor；Drive 中转：大文件和目录经 Drive 送达且不走慢路、开实例前就传完、任务报错也删临时文件、续传丢了回应的一块、拉取失败重试、Drive 未启用时退回直传、实例拿到缓存目录、清理只动过期的临时文件。`tests/test_unattended.py` 覆盖：帧段切分和逐段取回、重跑只渲缺的帧、到时间停下并给出下一步、出错时抢救已渲的帧、预算太小不开实例、`--max-cu` 超上限被拒、预算换成时间上限、预计超预算被拒、同一任务不重复开、别的任务不碰、`--detach` 后从新进程 `wait`、`wait --for` 先返回、脱离的任务没人取时自删、`wait` 被打断不删实例、`cancel`、长任务自动脱离、GPU 退避重试与放弃、实例被收回后换一台接着渲、产物太大合成视频、`estimate`、脱离的任务在 `wait` 结束前保留 Drive 上的文件、换的实例再从 Drive 拉一次。`tests/test_lib_sh.py` 用假的 curl 和 nvidia-smi 检查 `blender_bin` 的校验，以及没有 GPU 时 Blender 任务以退出码 12 停下；开着 Drive 缓存时校验照样成立，第一台实例存进缓存、下一台不连 blender.org 也能用，sha256 对不上的缓存副本不会被下载，`drive.py` 存取往返一致、同一文件只存一份。
+`tests/mock_colab.py` 按公开的接口文档模拟 Colab API、MCP、实例文件接口、实例本机的 unassign 服务、Google Drive（列文件、建文件夹、断点续传、下载、删除）和 Google 令牌接口，"实例"就是本机进程。`tests/test_colab_gpu.py` 覆盖：正常取回（含 70 MB 分块上传和下载）、分块上传丢回应、只取部分文件、任务报错、超时、SIGTERM、调度脚本被 SIGKILL 后实例自毁、自删持续重试、心跳令牌提前换新、宽限期上限、换卡、不合格的卡不申请、清理只动过期的本工具实例、凭据错误和粘贴错误、doctor；Drive 中转：大文件和目录经 Drive 送达且不走慢路、开实例前就传完、任务报错也删临时文件、续传丢了回应的一块、拉取失败重试、Drive 未启用时退回直传、实例拿到缓存目录、清理只动过期的临时文件。`tests/test_unattended.py` 覆盖：帧段切分和逐段取回、重跑只渲缺的帧、到时间停下并给出下一步、出错时抢救已渲的帧、预算太小不开实例、`--max-cu` 超上限被拒、预算换成时间上限、预计超预算被拒、同一任务不重复开、别的任务不碰、`--detach` 后从新进程 `wait`、`wait --for` 先返回、脱离的任务没人取时自删、`wait` 被打断不删实例、`cancel`、长任务自动脱离、GPU 退避重试与放弃、实例被收回后换一台接着渲、产物太大合成视频、`estimate`、脱离的任务在 `wait` 结束前保留 Drive 上的文件、换的实例再从 Drive 拉一次。`tests/test_setup.py` 覆盖 `doctor --setup`：能查出来的每一步问题（缺变量、格式不对、refresh token 填成访问令牌或授权码、Project ID 填成项目名称、`invalid_client`、`unauthorized_client`、`invalid_grant`、令牌没有 colaboratory 范围、Colab API 没启用、配额项目不能用、免费档开不了显卡），不挡路的提醒（Drive API 没启用、令牌没有 drive.file、没设 COLAB_QUOTA_PROJECT），以及任何凭据都不会被打印。`tests/test_lib_sh.py` 用假的 curl 和 nvidia-smi 检查 `blender_bin` 的校验，以及没有 GPU 时 Blender 任务以退出码 12 停下；开着 Drive 缓存时校验照样成立，第一台实例存进缓存、下一台不连 blender.org 也能用，sha256 对不上的缓存副本不会被下载，`drive.py` 存取往返一致、同一文件只存一份。
 
 每次推送和拉取请求都会由 GitHub Actions（`.github/workflows/test.yml`）跑这套测试，不需要任何凭据。
+
+## 许可
+
+[MIT](LICENSE)。
