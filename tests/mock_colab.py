@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
+FAKE_KERNEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fake_kernel')
+
 SPECS = [
     {'key': {'variant': 'VARIANT_CPU', 'accelerator': 'NONE', 'shape': 'SHAPE_STANDARD'}, 'eligible': True},
     {'key': {'variant': 'VARIANT_GPU', 'accelerator': 'T4', 'shape': 'SHAPE_STANDARD'}, 'eligible': True},
@@ -53,6 +55,12 @@ class State:
         self.slow_files = 0.0       # seconds each download of a file under out/ takes, like a slow link
         self.refuse_delete = set()  # runtime names the API refuses to delete (403)
         self.mcp_fail = 0           # answer the next N execute_code calls with a 503 page, like a proxy hiccup
+        # Colab gives back a runtime whose kernels ran no code for a while (about 25 minutes, measured
+        # 2026-12-13), however busy its GPU is. None: never.
+        self.idle_reclaim = None    # seconds
+        self.kernel_activity = {}   # runtime name -> when code last ran in one of its kernels
+        self.kernel_runs = {}       # runtime name -> {'agent': n, 'mcp': n}: who ran that code
+        self.no_kernel_client = False  # True: jupyter_client is missing on the runtime, so the agent cannot ping
         # One-time setup (SETUP.md), for doctor --setup:
         self.client_id = '1-id.apps.googleusercontent.com'  # other client IDs get invalid_client
         self.scope = ('https://www.googleapis.com/auth/colaboratory '
@@ -140,6 +148,17 @@ def make_handler(state, base):
                                        'scope': state.scope})
             if path.startswith('/rt/'):
                 return self.runtime_files(method, path, q)
+            if path.startswith('/kernel/') and method == 'POST':
+                # Code ran in a runtime's kernel from the runtime itself (tests/fake_kernel/jupyter_client).
+                name = 'runtimes/' + path.split('/')[2]
+                self.body()
+                with state.lock:
+                    if name not in state.runtimes:
+                        return self.send(404, raw=b'gone', ctype='text/plain')
+                    state.kernel_activity[name] = time.time()
+                    runs = state.kernel_runs.setdefault(name, {'agent': 0, 'mcp': 0})
+                    runs['agent'] += 1
+                return self.send(200, raw=b'', ctype='text/plain')
             if path.startswith('/tbe/') and method == 'POST':
                 # The runtime's own management service (TBE_RUNTIME_ADDR): unassign needs no token.
                 rid = path.split('/')[2]
@@ -207,6 +226,7 @@ def make_handler(state, base):
                                              'expireTime': datetime.fromtimestamp(time.time() + 3600, timezone.utc)
                                              .isoformat().replace('+00:00', 'Z')}}
                     state.runtimes[name] = rt
+                    state.kernel_activity[name] = time.time()
                     op = {'name': op_name, 'done': True, 'response': rt}
                 state.ops[op_name] = op
             self.send(200, {'name': op_name, 'done': False})
@@ -312,10 +332,23 @@ def make_handler(state, base):
             target = args.get('runtime') or args['session'].rsplit('/sessions/', 1)[0]
             with state.lock:
                 alive = target in state.runtimes
+                if alive:
+                    state.kernel_activity[target] = time.time()
+                    runs = state.kernel_runs.setdefault(target, {'agent': 0, 'mcp': 0})
+                    runs['mcp'] += 1
             if not alive:
                 return self.send(200, {'jsonrpc': '2.0', 'id': msg['id'], 'result': {
                     'content': [{'type': 'text', 'text': 'NOT_FOUND'}], 'isError': True}})
-            env = dict(os.environ, TBE_RUNTIME_ADDR=f'{base[len("http://"):]}/tbe/{target.split("/")[1]}')
+            rid = target.split('/')[1]
+            # Like Colab, execute_code runs in a kernel whose connection file the runtime keeps; here the
+            # file says where the fake jupyter_client reports that code ran.
+            kernels = os.path.join(state.sandbox, 'jupyter-runtime', rid)
+            os.makedirs(kernels, exist_ok=True)
+            with open(os.path.join(kernels, 'kernel-1.json'), 'w') as f:
+                json.dump({'activity_url': f'{base}/kernel/{rid}'}, f)
+            env = dict(os.environ, TBE_RUNTIME_ADDR=f'{base[len("http://"):]}/tbe/{rid}', JUPYTER_RUNTIME_DIR=kernels)
+            if not state.no_kernel_client:
+                env['PYTHONPATH'] = os.pathsep.join(filter(None, [FAKE_KERNEL, env.get('PYTHONPATH')]))
             p = subprocess.run([sys.executable, '-c', args['code']], capture_output=True, text=True, timeout=60,
                                env=env)
             out = {'stdout': p.stdout, 'stderr': p.stderr}
@@ -435,10 +468,25 @@ def drive_tree(state):
     return {path(m): m for m in by_id.values()}
 
 
+def reclaim_idle(state, server):
+    """Colab's side: give back runtimes whose kernels ran no code for state.idle_reclaim seconds."""
+    while server.socket.fileno() != -1:  # until server_close()
+        time.sleep(0.1)
+        with state.lock:
+            if state.idle_reclaim is None:
+                continue
+            for name in list(state.runtimes):
+                if time.time() - state.kernel_activity.get(name, 0) > state.idle_reclaim:
+                    del state.runtimes[name]
+                    state.deleted.append(name)
+                    state.deleted_by[name] = 'colab-idle'
+
+
 def serve(sandbox, fail_accelerators=()):
     state = State(os.path.realpath(sandbox), fail_accelerators)
     server = ThreadingHTTPServer(('127.0.0.1', 0), None)
     base = f'http://127.0.0.1:{server.server_address[1]}'
     server.RequestHandlerClass = make_handler(state, base)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=reclaim_idle, args=(state, server), daemon=True).start()
     return server, state, base

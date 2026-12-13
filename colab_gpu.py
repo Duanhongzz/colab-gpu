@@ -49,6 +49,7 @@ DRIVE_HOME = 'colab-gpu'  # Drive folder: tmp/ for staged --put files, cache/ fo
 DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file'
 FOLDER_MIME = 'application/vnd.google-apps.folder'
 CHUNK = 8 << 20           # bytes of file data per upload request: ~40 s at the measured 0.2 MB/s
+KEEPALIVE_SECONDS = 240   # how often code runs in the runtime's kernel: Colab reclaims after ~25 idle minutes
 MAX_GRACE_MINUTES = 45    # the heartbeat token must outlive the grace period, and Google's last 60 minutes
 GRPC = {3: 'INVALID_ARGUMENT', 4: 'DEADLINE_EXCEEDED', 5: 'NOT_FOUND', 6: 'ALREADY_EXISTS',
         7: 'PERMISSION_DENIED', 8: 'RESOURCE_EXHAUSTED', 9: 'FAILED_PRECONDITION', 13: 'INTERNAL',
@@ -754,6 +755,8 @@ class Attachment:
         self.status = {}
         self.encoded = None
         self.last_beat = 0.0
+        self.last_kernel_ping = 0.0
+        self.warned_keepalive = False
 
     def beat_every(self):
         return min(60, self.grace / 3)
@@ -787,6 +790,35 @@ class Attachment:
         self.rt.put(f'{self.job}/ctl/heartbeat', str(time.time()).encode())
         self.last_beat = time.time()
 
+    def keep_kernel_busy(self, status):
+        """Colab gives a runtime back after about 25 minutes without code running in its kernel, even
+        mid-render. The agent on the runtime runs `pass` in the kernel every few minutes; when it says
+        that fails (or is an older agent that does not do it), do it from here, on this runtime only."""
+        every = self.config.get('keepalive_seconds', KEEPALIVE_SECONDS)
+        if not every:
+            return
+        if not status.get('agent_time'):
+            return  # the agent has not written its status yet
+        ka = status.get('keepalive')
+        now = time.time()
+        agent_now = status.get('agent_time') or now  # compare on the runtime's clock
+        if ka is not None:
+            if ka.get('last_ok') and agent_now - ka['last_ok'] < 2 * every:
+                return
+            if not ka.get('error') and agent_now - status.get('started', agent_now) < 2 * every:
+                return  # the agent's first ping is still on its way
+        if now - self.last_kernel_ping < every:
+            return
+        self.last_kernel_ping = now
+        try:
+            self.colab.mcp('execute_code', {'runtime': self.config['runtime'], 'code': 'pass'}, timeout=120)
+            if not self.warned_keepalive:
+                log(('实例上的看门程序是旧版，不会保活' if ka is None else f'实例上的保活没在工作（{ka.get("error")}）') +
+                    f'，改由这里每 {every / 60:g} 分钟在实例内核里跑一次空代码，免得 Colab 当它空闲收回。')
+                self.warned_keepalive = True
+        except Exception as e:  # noqa: BLE001 - try again next round
+            log(f'保活失败（稍后再试）：{e}')
+
     def read_status(self):
         raw = self.rt.read(f'{self.job}/ctl/status.json')
         self.status = json.loads(raw) if raw else {}
@@ -812,6 +844,7 @@ class Attachment:
                     self.heartbeat()
                 chunk = self.rt.read(f'{self.job}/job.log', offset) or b''
                 status = self.read_status()
+                self.keep_kernel_busy(status)
                 if any(s['state'] == 'done' and (s['start'], s['end']) not in self.credited
                        for s in status.get('segments', [])):
                     self.fetch(lenient=True)  # a file that fails now is fetched on a later round
@@ -1119,6 +1152,7 @@ def start_job(a, colab, auth, guard, ledger, out_dir, summary, command, uploads,
         rt.mkdir(posixpath.join(job, sub))
     config = {'cmd': command, 'runtime': name, 'max_seconds': max_s, 'grace_seconds': grace,
               'hard_seconds': max_s + keep, 'tick_seconds': a.tick, 'env': dict(a.env),
+              'keepalive_seconds': a.keepalive,
               'detached': a.detached, 'keep_seconds': keep, 'limit_state': limit_state,
               'frames': {'todo': frame_ranges(frames), 'first': a.first_frames,
                          'target_seconds': a.segment_minutes * 60,
@@ -2056,6 +2090,7 @@ def main(argv=None):
         r.add_argument('--poll', type=float, default=15, help=argparse.SUPPRESS)
         r.add_argument('--report', type=float, default=60, help=argparse.SUPPRESS)
         r.add_argument('--tick', type=float, default=10, help=argparse.SUPPRESS)
+        r.add_argument('--keepalive', type=float, default=KEEPALIVE_SECONDS, help=argparse.SUPPRESS)
         r.add_argument('--stall-seconds', type=float, default=150, help=argparse.SUPPRESS)
         r.add_argument('args', nargs=argparse.REMAINDER, help='-- 之后：传给 --script 的参数')
 
