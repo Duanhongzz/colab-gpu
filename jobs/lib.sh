@@ -49,28 +49,63 @@ optix_denoiser_weights() {
   return $ok
 }
 
-# Writes a Blender startup script that turns on OptiX (else CUDA) for every scene, prints its path.
+# Writes a Blender startup script, prints its path. It turns on OptiX (else CUDA), and exits Blender with
+# code 12 when neither is there, unless ALLOW_CPU=1: a CPU render on a GPU runtime only burns compute
+# units. Handlers keep every scene on the GPU, including scenes a script builds later, --factory-startup
+# scenes and .blend files loaded after it. Frames already in the output folder are skipped (the segment
+# is being retried), unless BLENDER_OVERWRITE=1.
 gpu_setup_py() {
   local path="$JOB/gpu_setup.py"
   cat > "$path" <<'PY'
+import os, sys
 import bpy
+
 prefs = bpy.context.preferences.addons['cycles'].preferences
-for kind in ('OPTIX', 'CUDA'):
+kind = None
+for candidate in ('OPTIX', 'CUDA'):
     try:
-        prefs.compute_device_type = kind
+        prefs.compute_device_type = candidate
     except TypeError:
         continue
     prefs.get_devices()
-    found = [d.name for d in prefs.devices if d.type == kind]
+    found = [d.name for d in prefs.devices if d.type == candidate]
     if found:
         for d in prefs.devices:
-            d.use = d.type == kind
-        for scene in bpy.data.scenes:
-            scene.cycles.device = 'GPU'
+            d.use = d.type == candidate
+        kind = candidate
         print('GPU_SETUP', kind, found, flush=True)
         break
-else:
-    print('GPU_SETUP none: rendering on CPU', flush=True)
+if kind is None:
+    print('GPU_SETUP none', flush=True)
+    if os.environ.get('ALLOW_CPU') != '1':
+        print('== 错误：Blender 找不到 OptiX/CUDA 设备，不拿 CPU 渲染冒充。'
+              '确实要用 CPU，加 --env ALLOW_CPU=1。', file=sys.stderr, flush=True)
+        os._exit(12)
+
+
+@bpy.app.handlers.persistent
+def claude_gpu_everywhere(*_args):
+    for scene in bpy.data.scenes:
+        if kind:
+            scene.cycles.device = 'GPU'
+        if os.environ.get('BLENDER_OVERWRITE') != '1':
+            scene.render.use_overwrite = False
+
+
+@bpy.app.handlers.persistent
+def claude_gpu_report(scene, *_args):
+    claude_gpu_everywhere()
+    engine = scene.render.engine
+    device = scene.cycles.device if engine == 'CYCLES' else 'GPU'
+    print(f'GPU_RENDER {scene.name} {engine} {device} {kind or "CPU"}', flush=True)
+
+
+for handlers, fn in ((bpy.app.handlers.load_post, claude_gpu_everywhere),
+                     (bpy.app.handlers.render_pre, claude_gpu_everywhere),
+                     (bpy.app.handlers.render_init, claude_gpu_report)):
+    if fn.__name__ not in [h.__name__ for h in handlers]:
+        handlers.append(fn)
+claude_gpu_everywhere()
 PY
   echo "$path"
 }

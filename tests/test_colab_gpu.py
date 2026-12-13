@@ -125,7 +125,7 @@ class Failures(DriverTest):
                 break
             time.sleep(0.5)
         self.assert_no_live_runtimes()
-        self.assertEqual(self.state.deleted_by[name], 'claude-colab-gpu-agent')
+        self.assertEqual(self.state.deleted_by[name], 'unassign')  # no token needed
         job = self.root / 'content' / 'claude-jobs' / name.split('/')[1]
         self.assertEqual(json.loads((job / 'ctl' / 'status.json').read_text())['state'], 'orphaned')
         self.assertIn('self-delete accepted', (job / 'ctl' / 'agent.log').read_text())
@@ -171,6 +171,7 @@ class Failures(DriverTest):
         proc.wait()
         proc.stdout.close()
         self.state.reject_tokens = True  # every access token is now refused, as if it had expired
+        self.state.reject_unassign = True  # and the runtime's own unassign service is not there
         name = next(iter(self.state.runtimes))
         agent_log = self.root / 'content' / 'claude-jobs' / name.split('/')[1] / 'ctl' / 'agent.log'
         for _ in range(240):
