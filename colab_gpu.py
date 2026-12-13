@@ -6,8 +6,8 @@ and always give the runtime back.
     python3 colab_gpu.py doctor
     python3 colab_gpu.py run --name probe --gpu L4,T4 --script jobs/probe.sh
     python3 colab_gpu.py estimate --frames 1-2400 ...   then   run [--detach] --frames 1-2400 ...
-    python3 colab_gpu.py wait [job]      python3 colab_gpu.py cancel [job]
-    python3 colab_gpu.py ls              python3 colab_gpu.py sweep
+    python3 colab_gpu.py wait [job]      python3 colab_gpu.py cancel job
+    python3 colab_gpu.py ls [--json]     python3 colab_gpu.py sweep
 
 Credentials come from environment variables that the person sets in the cloud environment:
 COLAB_CLIENT_ID, COLAB_CLIENT_SECRET, COLAB_REFRESH_TOKEN and COLAB_QUOTA_PROJECT.
@@ -15,6 +15,7 @@ Standard library only. See README.md (README.en.md) and SETUP.md (SETUP.en.md) n
 """
 import argparse
 import base64
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -26,12 +27,15 @@ import signal
 import sys
 import tarfile
 import tempfile
+import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime
+from http.client import HTTPException  # not `import http.client`: this module has a function named http
 from pathlib import Path
 
 API = os.environ.get('COLAB_GPU_API', 'https://colaboratory.googleapis.com').rstrip('/')
@@ -52,11 +56,46 @@ GRPC = {3: 'INVALID_ARGUMENT', 4: 'DEADLINE_EXCEEDED', 5: 'NOT_FOUND', 6: 'ALREA
 
 
 class Fail(Exception):
-    """An error with a message meant for the person; exits 1 without a traceback."""
+    """An error with a message meant for the person; exits 1 without a traceback.
+
+    `kind` goes into SUMMARY so an agent can tell what happened without reading the Chinese text;
+    `next` is the command or step to take, when there is one.
+    """
+    kind = 'infra'
+
+    def __init__(self, message='', next=None):
+        super().__init__(message)
+        self.next = next
 
 
 class Gone(Fail):
     """The runtime no longer exists."""
+
+
+class CredentialError(Fail):
+    """A credential is missing or Google refuses it: only the person can fix this."""
+    kind = 'credentials'
+
+
+class Usage(Fail):
+    """The command line asks for something that cannot work."""
+    kind = 'usage'
+
+
+class NoGpu(Fail):
+    kind = 'no_gpu'
+
+
+class OverBudget(Fail):
+    kind = 'budget'
+
+
+class AlreadyRunning(Fail):
+    kind = 'already_running'
+
+
+class TooBig(Fail):
+    """The outputs are over --max-download-mb and cannot be shrunk: retrying will not help."""
 
 
 class Interrupted(BaseException):
@@ -93,10 +132,15 @@ def http(method, url, headers=None, body=None, timeout=120, retries=4):
             with _opener.open(req, timeout=timeout) as r:
                 return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
         except urllib.error.HTTPError as e:
-            return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
-        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
+            try:
+                raw = e.read()
+            except (OSError, HTTPException):
+                raw = b''
+            return e.code, {k.lower(): v for k, v in e.headers.items()}, raw
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError, HTTPException) as e:
+            # HTTPException: a connection cut in the middle of a body raises IncompleteRead, not OSError.
             if attempt == retries:
-                raise Fail(f'连不上 {urllib.parse.urlsplit(url).netloc}：{e}')
+                raise Fail(f'连不上 {urllib.parse.urlsplit(url).netloc}：{type(e).__name__}: {e}')
             time.sleep(2 ** attempt)
 
 
@@ -126,7 +170,7 @@ def clean_credential(name, value):
             v = decoded
             notes.append('还原了网址编码')
     if name == 'COLAB_REFRESH_TOKEN' and v.startswith('ya29.'):
-        raise Fail('COLAB_REFRESH_TOKEN 填成了访问令牌（ya29. 开头，1 小时就过期）。'
+        raise CredentialError('COLAB_REFRESH_TOKEN 填成了访问令牌（ya29. 开头，1 小时就过期）。'
                    '要填 Playground 返回结果里 "refresh_token" 的值（1// 开头）。')
     if name == 'COLAB_CLIENT_ID' and not v.endswith('.apps.googleusercontent.com'):
         notes.append('看起来不像客户端 ID（应以 .apps.googleusercontent.com 结尾）')
@@ -135,14 +179,17 @@ def clean_credential(name, value):
     return v, notes
 
 
+CREDENTIAL_ERRORS = ('invalid_grant', 'invalid_client', 'unauthorized_client', 'deleted_client')
+
+
 class Auth:
     NEED = ('COLAB_CLIENT_ID', 'COLAB_CLIENT_SECRET', 'COLAB_REFRESH_TOKEN')
 
     def __init__(self, quiet=False):
         missing = [k for k in self.NEED if not os.environ.get(k)]
         if missing:
-            raise Fail('缺环境变量 ' + '、'.join(missing) + '。请在 Project settings → 云端环境里添加，'
-                       '新开的会话才读得到。设置步骤见 SETUP.md（SETUP.en.md），doctor --setup 会指出卡在哪一步。')
+            raise CredentialError('缺环境变量 ' + '、'.join(missing) + '。请在 Project settings → 云端环境里添加，'
+                                  '新开的会话才读得到。设置步骤见 SETUP.md（SETUP.en.md），doctor --setup 会指出卡在哪一步。')
         self.cred = {}
         for k in self.NEED + ('COLAB_QUOTA_PROJECT',):
             self.cred[k], notes = clean_credential(k, os.environ.get(k, ''))
@@ -165,7 +212,10 @@ class Auth:
             self.error = data.get('error', '') or f'HTTP {status}'
             hint = ('refresh token 失效了（被撤销、超过 6 个月没用，或 OAuth 应用还在「测试」状态，7 天就过期）。'
                     '按 SETUP.md 第 6 步重新拿一个，填回环境变量。') if data.get('error') == 'invalid_grant' else ''
-            raise Fail(f'换访问令牌失败：{status} {data.get("error", "")} {data.get("error_description", "")} {hint}')
+            why = f'换访问令牌失败：{status} {data.get("error", "")} {data.get("error_description", "")} {hint}'
+            if data.get('error') in CREDENTIAL_ERRORS or status in (400, 401) and data.get('error'):
+                raise CredentialError(why)
+            raise Fail(why)
         self.access = data['access_token']
         self.expiry = time.time() + int(data.get('expires_in', 3600))
         self.scopes = data.get('scope', '').split()
@@ -273,13 +323,15 @@ class Runtime:
         self.expires = parse_time(info['expireTime'])
         self.spec = rt.get('runtimeSpec', {})
 
-    def _call(self, method, route, path, body=None, headers=None, timeout=300, query=None, retries=4):
+    def _url(self, route, path, query=None):
         if time.time() > self.expires - 600:
             self.refresh()
-        h = {'X-Colab-Runtime-Proxy-Token': self.token, **(headers or {})}
         url = f'{self.url}/{route}/{urllib.parse.quote(path.lstrip("/"), safe="/")}'
-        if query:
-            url += '?' + urllib.parse.urlencode(query)
+        return url + ('?' + urllib.parse.urlencode(query) if query else '')
+
+    def _call(self, method, route, path, body=None, headers=None, timeout=300, query=None, retries=4):
+        url = self._url(route, path, query)
+        h = {'X-Colab-Runtime-Proxy-Token': self.token, **(headers or {})}
         status, rh, raw = http(method, url, h, body, timeout=timeout, retries=retries)
         if status == 404 and not self.colab.exists(self.name):
             raise Gone('实例已经不在了（被 Colab 收回或被删掉）。')
@@ -294,27 +346,37 @@ class Runtime:
                 raise Fail(f'在实例上建目录 /{cur} 失败：{status} {raw[:200]!r}')
 
     def put(self, path, data, tries=4):
-        """Write a file on the runtime, in CHUNK pieces, and check its size there.
+        """Write a file on the runtime, in CHUNK pieces, and check its size there. `data` is bytes, or
+        a local Path that is read one piece at a time (a big file never sits in memory whole).
 
         Chunk 1 overwrites and later chunks append, so a chunk is never resent on its own: a retry
         after a lost response would append it twice. Any failure starts the whole file again.
         """
-        pieces = [data[i:i + CHUNK] for i in range(0, len(data), CHUNK)] or [b'']
+        size = data.stat().st_size if isinstance(data, Path) else len(data)
+        count = max(1, -(-size // CHUNK))
+
+        def piece(n):
+            if isinstance(data, Path):
+                with open(data, 'rb') as f:
+                    f.seek(n * CHUNK)
+                    return f.read(CHUNK)
+            return data[n * CHUNK:(n + 1) * CHUNK]
+
         for attempt in range(tries):
             if attempt:
                 time.sleep(2 ** attempt)
             try:
-                for n, piece in enumerate(pieces, 1):
-                    model = {'type': 'file', 'format': 'base64', 'content': base64.b64encode(piece).decode()}
-                    if len(pieces) > 1:
-                        model['chunk'] = -1 if n == len(pieces) else n
+                for n in range(1, count + 1):
+                    model = {'type': 'file', 'format': 'base64', 'content': base64.b64encode(piece(n - 1)).decode()}
+                    if count > 1:
+                        model['chunk'] = -1 if n == count else n
                     status, _, raw = self._call('PUT', 'api/contents', path, model, retries=0)
                     if status >= 400:
                         raise Fail(f'{status} {raw[:200]!r}')
                 status, _, raw = self._call('GET', 'api/contents', path, query={'content': '0'})
-                size = json.loads(raw).get('size') if status == 200 else None
-                if status != 200 or size not in (None, len(data)):
-                    raise Fail(f'实例上的大小不对（{size} 字节，应为 {len(data)}）' if status == 200
+                there = json.loads(raw).get('size') if status == 200 else None
+                if status != 200 or there not in (None, size):
+                    raise Fail(f'实例上的大小不对（{there} 字节，应为 {size}）' if status == 200
                                else f'查大小失败：{status}')
                 return
             except Gone:
@@ -333,14 +395,48 @@ class Runtime:
             raise Fail(f'读 {path} 失败：{status}')
         return raw if (status == 206 or not start) else raw[start:]
 
-    def download(self, path, dest, size):
+    def download(self, path, dest, size, tries=3):
+        """Stream a file into dest.part and rename it to dest only once it is whole, so a cut-off
+        download never leaves a short file that looks finished (frames_on_disk trusts any file)."""
         dest.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(3):
-            data = self.read(path)
-            if data is not None and len(data) == size:
-                dest.write_bytes(data)
+        part = dest.with_name(dest.name + '.part')
+        got = None
+        for attempt in range(tries):
+            if attempt:
+                time.sleep(2 * attempt)
+            try:
+                got = self._stream(path, part)
+            except Gone:
+                raise
+            except Fail as e:
+                log(f'取回 {posixpath.basename(path)} 第 {attempt + 1} 次失败：{e}')
+                continue
+            if got == size:
+                part.replace(dest)
                 return
-        raise Fail(f'取回 {path} 不完整（应为 {size} 字节）。')
+        with contextlib.suppress(OSError):
+            part.unlink()
+        raise Fail(f'取回 {path} 不完整（{got} 字节，应为 {size}）。')
+
+    def _stream(self, path, dest, timeout=300):
+        """Write the runtime's file at `path` to local `dest`; the number of bytes, or None if missing."""
+        req = urllib.request.Request(self._url('files', path), headers={
+            'user-agent': 'claude-colab-gpu', 'X-Colab-Runtime-Proxy-Token': self.token})
+        try:
+            with _opener.open(req, timeout=timeout) as r, open(dest, 'wb') as f:
+                got = 0
+                for block in iter(lambda: r.read(1 << 20), b''):
+                    f.write(block)
+                    got += len(block)
+                return got
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                if not self.colab.exists(self.name):
+                    raise Gone('实例已经不在了（被 Colab 收回或被删掉）。')
+                return None
+            raise Fail(f'读 {path} 失败：{e.code}')
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError, HTTPException) as e:
+            raise Fail(f'读 {path} 断了：{type(e).__name__}: {e}')
 
     def walk(self, path):
         """(path, size, modified epoch or None) of every file under `path`."""
@@ -432,7 +528,11 @@ def sweep(colab, mode='expired', quiet=False, runtimes=None):
     for rt in colab.runtimes() if runtimes is None else runtimes:
         name, deadline = rt['name'], runtime_deadline(rt['name'])
         if mode == 'everything' or (deadline is not None and (mode == 'mine' or now > deadline + 300)):
-            colab.delete(name)
+            try:
+                colab.delete(name)
+            except (ApiError, Fail) as e:  # tidying up after others must not stop this run
+                log(f'清理遗留实例 {name} 失败，跳过（下次 run 或 sweep 再试）：{e}')
+                continue
             gone.append(name)
             log(f'清理掉遗留实例 {name}（{describe(rt.get("runtimeSpec", {}))}）')
     if not gone and not quiet:
@@ -496,7 +596,7 @@ def cu_cap():
     except ValueError:
         value = 0
     if value <= 0:
-        raise Fail(f'COLAB_MAX_CU 要是正数（一个任务最多花多少计算单元），现在是 {raw!r}。')
+        raise Usage(f'COLAB_MAX_CU 要是正数（一个任务最多花多少计算单元），现在是 {raw!r}。')
     return value
 
 
@@ -510,12 +610,12 @@ def parse_frames(text):
         try:
             start, end = int(a), int(b) if sep else int(a)
         except ValueError:
-            raise Fail(f'--frames 写成 1-240 或 1-100,200-240，不认识 {part!r}。')
+            raise Usage(f'--frames 写成 1-240 或 1-100,200-240，不认识 {part!r}。')
         if end < start:
-            raise Fail(f'--frames 里 {part} 的结束帧比开始帧小。')
+            raise Usage(f'--frames 里 {part} 的结束帧比开始帧小。')
         frames.update(range(start, end + 1))
     if not frames:
-        raise Fail('--frames 是空的。')
+        raise Usage('--frames 是空的。')
     return frames
 
 
@@ -537,7 +637,7 @@ def frame_pattern(pattern):
     """'frames/####.png' -> a regex whose group 1 is the frame number."""
     import re
     if not pattern or '#' not in pattern:
-        raise Fail("--frame-files 要用 # 标出帧号，如 'frames/####.png'。")
+        raise Usage("--frame-files 要用 # 标出帧号，如 'frames/####.png'。")
     out = ''
     for token in re.findall(r'#+|\*|[^#*]+', pattern):
         out += r'(\d+)' if token[0] == '#' else '[^/]*' if token == '*' else re.escape(token)
@@ -619,7 +719,7 @@ def local_files(spec):
     local, _, remote = spec.partition(':')
     src = Path(local)
     if not src.exists():
-        raise Fail(f'找不到要上传的 {local}')
+        raise Usage(f'找不到要上传的 {local}')
     remote = remote or src.name
     if src.is_file():
         return [(src, remote)]
@@ -653,6 +753,30 @@ class Attachment:
         self.times = {}      # remote path -> modified time, on the runtime's clock
         self.status = {}
         self.encoded = None
+        self.last_beat = 0.0
+
+    def beat_every(self):
+        return min(60, self.grace / 3)
+
+    @contextlib.contextmanager
+    def keepalive(self):
+        """Keep the heartbeat going during a long fetch or encode: in attached mode the agent deletes
+        the runtime after grace_seconds without one, even when the job is over and outputs are pending."""
+        stop = threading.Event()
+
+        def loop():
+            while not stop.wait(max(0.2, self.beat_every() - (time.time() - self.last_beat))):
+                if time.time() - self.last_beat >= self.beat_every():
+                    try:
+                        self.heartbeat()
+                    except Exception as e:  # noqa: BLE001 - a missed beat is retried; never kill the fetch
+                        log(f'心跳失败（稍后再试）：{e}')
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+        try:
+            yield
+        finally:
+            stop.set()
 
     def heartbeat(self):
         # The agent may need this token up to `grace` seconds after the last heartbeat, then a few
@@ -661,6 +785,7 @@ class Attachment:
             'api': API, 'access_token': self.auth.token(min_valid=min(self.grace + 300, 3000)),
             'quota_project': self.auth.quota}).encode())
         self.rt.put(f'{self.job}/ctl/heartbeat', str(time.time()).encode())
+        self.last_beat = time.time()
 
     def read_status(self):
         raw = self.rt.read(f'{self.job}/ctl/status.json')
@@ -678,18 +803,20 @@ class Attachment:
         a = self.a
         log_path = self.out_dir / 'job.log'
         offsets = self.ledger.data.setdefault('log_offsets', {})
-        offset, beat, last_line, last_print = offsets.get(self.rid, 0), 0.0, '', 0.0
+        offset, last_line, last_print = offsets.get(self.rid, 0), '', 0.0
         errors, agent_seen, agent_moved = 0, None, time.monotonic()
         limit = self.meta['launched'] + self.config['max_seconds'] + self.grace + 120
         while True:
             try:
-                if time.time() - beat > min(60, self.grace / 3):
+                if time.time() - self.last_beat > self.beat_every():
                     self.heartbeat()
-                    beat = time.time()
                 chunk = self.rt.read(f'{self.job}/job.log', offset) or b''
                 status = self.read_status()
+                if any(s['state'] == 'done' and (s['start'], s['end']) not in self.credited
+                       for s in status.get('segments', [])):
+                    self.fetch(lenient=True)  # a file that fails now is fetched on a later round
                 errors = 0
-            except Gone:
+            except (Gone, TooBig):
                 raise
             except Fail as e:  # a network blip should not throw away a long render
                 errors += 1
@@ -710,9 +837,6 @@ class Attachment:
                 frames = f' · 帧 {self.frames_done()}/{self.frames_total()}' if self.meta.get('todo') else ''
                 log(f'{state} · 已运行 {(time.time() - self.meta["launched"]) / 60:.1f} 分钟{frames} · {last_line[:160]}')
                 last_print = time.time()
-            if any(s['state'] == 'done' and (s['start'], s['end']) not in self.credited
-                   for s in status.get('segments', [])):
-                self.fetch()
             if state not in ('starting', 'running'):
                 return status
             if status.get('agent_time') != agent_seen:  # compared by change, so clock skew does not matter
@@ -725,9 +849,11 @@ class Attachment:
                 return None
             time.sleep(a.poll)
 
-    def fetch(self, rescue=False):
+    def fetch(self, rescue=False, lenient=False):
         """Bring home files under out/ that are new or changed, then credit the frame segments that had
-        finished before the listing. A rescue (after an error) has 90 seconds and skips no frame checks."""
+        finished before the listing. A rescue (after an error) has 90 seconds and skips no frame checks.
+        Lenient (between segments, while the job runs): a file that fails, such as a frame still being
+        written, is skipped and fetched on a later round, and nothing is credited this round."""
         status = self.read_status() if not rescue else self.status
         finished = [(s['start'], s['end']) for s in status.get('segments', []) if s['state'] == 'done']
         wanted = self.meta.get('get') or ['*']
@@ -745,22 +871,34 @@ class Attachment:
         if total > self.meta['max_download_mb'] * 1e6:
             if not rescue and self.shrink(new):
                 return self.fetch()
-            raise Fail(f'产物 {total / 1e6:.0f} MB 超过 --max-download-mb {self.meta["max_download_mb"]:.0f}，'
+            raise TooBig(f'产物 {total / 1e6:.0f} MB 超过 --max-download-mb {self.meta["max_download_mb"]:.0f}，'
                        '也没有能压成视频的帧。只取需要的文件（--get），或调高 --max-download-mb。')
         if new:
             log(('抢救' if rescue else '取回') + f' {len(new)} 个文件（{sum(s for *_, s in new) / 1e6:.1f} MB）到 {self.out_dir} …')
         deadline = time.time() + 90
-        for p, rel, size in new:
-            if rescue and time.time() > deadline:
-                log('抢救时间到，剩下的不取了。')
-                break
-            self.rt.download(p, self.out_dir / rel, size)
-            self.fetched.append(str(self.out_dir / rel))
-        else:
-            if finished:
-                self.ledger.add_done(f for s, e in finished for f in range(s, e + 1))
-                self.credited.update(finished)
-                self.ledger.save()
+        complete = True
+        with self.keepalive():
+            for p, rel, size in new:
+                if rescue and time.time() > deadline:
+                    log('抢救时间到，剩下的不取了。')
+                    complete = False
+                    break
+                try:
+                    self.rt.download(p, self.out_dir / rel, size)
+                except Gone:
+                    raise
+                except Fail as e:
+                    if not (lenient or rescue):
+                        raise
+                    log(f'{rel} 这次没取回（{e}），' + ('先跳过。' if rescue else '下一轮再取。'))
+                    complete = False
+                    continue
+                if str(self.out_dir / rel) not in self.fetched:
+                    self.fetched.append(str(self.out_dir / rel))
+        if complete and finished:
+            self.ledger.add_done(f for s, e in finished for f in range(s, e + 1))
+            self.credited.update(finished)
+            self.ledger.save()
         if rescue and self.meta.get('frame_files'):
             # The frame that was being written when the job stopped may be cut short: render it again.
             running = [s for s in status.get('segments', []) if s['state'] != 'done']
@@ -796,7 +934,8 @@ class Attachment:
                 f'r = subprocess.run(["bash", "-c", {script!r}], capture_output=True, text=True)\n'
                 'print("ENCODE_RC", r.returncode)\nprint(r.stderr[-1500:])\n')
         try:
-            result = self.colab.mcp('execute_code', {'runtime': self.config['runtime'], 'code': code}, timeout=660)
+            with self.keepalive():
+                result = self.colab.mcp('execute_code', {'runtime': self.config['runtime'], 'code': code}, timeout=660)
         except Fail as e:
             log(f'合成视频失败：{e}')
             return False
@@ -818,8 +957,8 @@ class Attachment:
                     break
                 time.sleep(max(self.a.tick / 2, 0.1))
             self.fetch(rescue=True)
-        except (Fail, ApiError, ValueError) as e:
-            log(f'抢救产物失败：{e}')
+        except Exception as e:  # noqa: BLE001 - the rescue is a bonus; the runtime must still be deleted
+            log(f'抢救产物失败：{type(e).__name__}: {e}')
 
     def per_frame(self):
         """Seconds per frame, from file times when there are two or more frames, and per-run start-up."""
@@ -887,25 +1026,26 @@ def start_job(a, colab, auth, guard, ledger, out_dir, summary, command, uploads,
     ledger.settle(live)
     same = [rid for rid in ledger.data['open'] if 'runtimes/' + rid in live]
     if same and not a.parallel:
-        raise Fail(f'这个任务（{out_dir}）已经有实例在跑：{same[0]}。接上它看进度、取产物：`{me()} wait {same[0]}`；'
-                   f'确定不要它了：`{me()} cancel {same[0]}`。确实要再开一台同时跑，加 --parallel。')
+        raise AlreadyRunning(f'这个任务（{out_dir}）已经有实例在跑：{same[0]}。接上它看进度、取产物：`{me()} wait {same[0]}`；'
+                   f'确定不要它了：`{me()} cancel {same[0]}`。确实要再开一台同时跑，加 --parallel。',
+                             next=f'{me()} wait {same[0]}')
     others = [n.rsplit('/', 1)[-1] for n in busy_jobs(runtimes) if n in live and n.rsplit('/', 1)[-1] not in same]
     if others:
         log(f'提醒：账号里还有本工具开的其他实例在跑（{", ".join(others)}），多半是别的会话的任务，不要动它们。')
     cap = cu_cap()
     budget = a.max_cu or cap
     if budget > cap:
-        raise Fail(f'--max-cu {budget:g} 超过上限 COLAB_MAX_CU={cap:g}。降低设置（采样、分辨率、帧数）让任务装进上限；'
+        raise OverBudget(f'--max-cu {budget:g} 超过上限 COLAB_MAX_CU={cap:g}。降低设置（采样、分辨率、帧数）让任务装进上限；'
                    '要花更多，由人调高 COLAB_MAX_CU。')
     left = budget - ledger.committed()
     if left < 0.05:
-        raise Fail(f'这个任务（{out_dir}）已经花了约 {ledger.committed():.1f} CU，到了预算 {budget:g}。'
+        raise OverBudget(f'这个任务（{out_dir}）已经花了约 {ledger.committed():.1f} CU，到了预算 {budget:g}。'
                    '降低设置（采样、分辨率、帧数）换个 --name 重来，或在回复里说明还差多少、需要人调高 COLAB_MAX_CU。')
     specs = colab.specs()
     candidates = pick_specs(specs, a.gpu.split(','), a.high_mem)
     if not candidates:
         eligible = ', '.join(describe(s['key']) for s in specs if s.get('eligible')) or '无'
-        raise Fail(f'没有可用的 {a.gpu}。这个账号现在能用的：{eligible}')
+        raise NoGpu(f'没有可用的 {a.gpu}。这个账号现在能用的：{eligible}')
     if frames and not a.estimate_only:
         guess = project(ledger, frames, rate_of(candidates[0]), a.segment_minutes * 60)
         if guess:
@@ -913,7 +1053,7 @@ def start_job(a, colab, auth, guard, ledger, out_dir, summary, command, uploads,
             log(f'按测得的速度，剩下 {len(frames)} 帧预计 {guess["minutes"]:.0f} 分钟、约 {guess["cu"]:.1f} CU'
                 f'（预算还剩 {left:.1f}）。')
             if guess['cu'] > left:
-                raise Fail(f'预计要 {guess["cu"]:.1f} CU，超过这个任务剩下的预算 {left:.1f} CU（上限 COLAB_MAX_CU={cap:g}）。'
+                raise OverBudget(f'预计要 {guess["cu"]:.1f} CU，超过这个任务剩下的预算 {left:.1f} CU（上限 COLAB_MAX_CU={cap:g}）。'
                            '降低设置（采样、分辨率、帧数）后换个 --name 先 estimate；装不进就只渲一部分帧，'
                            '在回复里说明剩下的需要多少 CU。')
     total = sum(f.stat().st_size for f, _ in uploads)
@@ -945,6 +1085,7 @@ def start_job(a, colab, auth, guard, ledger, out_dir, summary, command, uploads,
                 if e.status in ('FAILED_PRECONDITION', 'RESOURCE_EXHAUSTED', 'UNAVAILABLE'):
                     busy.append(f'{describe(key)}（{e.reason or e.status}）')
                     log(f'{describe(key)} 现在拿不到（{e.status} {e.reason}），换下一个。')
+                    forget_if_never_made(colab, guard, name)
                     continue
                 raise
             got = key
@@ -952,11 +1093,11 @@ def start_job(a, colab, auth, guard, ledger, out_dir, summary, command, uploads,
         if got:
             break
         if not busy:
-            raise Fail(f'剩下的预算 {left:.2f} CU 不够开任何一台候选（{", ".join(skipped)}）。'
+            raise OverBudget(f'剩下的预算 {left:.2f} CU 不够开任何一台候选（{", ".join(skipped)}）。'
                        '降低设置换个 --name 重来，或在回复里说明需要人调高 COLAB_MAX_CU。')
         if time.time() + 1 > give_up:
-            raise Fail(f'等了 {a.wait_gpu:g} 分钟，候选都拿不到：{"、".join(busy)}。'
-                       '换 --gpu（比如加上 T4），或过一阵再跑。')
+            raise NoGpu(f'等了 {a.wait_gpu:g} 分钟，候选都拿不到：{"、".join(busy)}。'
+                        '换 --gpu（比如加上 T4），或过一阵再跑。')
         wait = min(pause, give_up - time.time())
         log(f'候选都拿不到，{wait:.0f} 秒后再试（最多等到 {time.strftime("%H:%M", time.localtime(give_up))}）…')
         time.sleep(wait)
@@ -964,6 +1105,7 @@ def start_job(a, colab, auth, guard, ledger, out_dir, summary, command, uploads,
     key = got
     created = time.time()
     ledger.open(rid, rate, created, created + hard)
+    remember_out_dir(out_dir)
     if created - t0 > 60:
         summary['gpu_waited_minutes'] = round((created - t0) / 60, 1)
     rt = Runtime(colab, name)
@@ -997,15 +1139,68 @@ def start_job(a, colab, auth, guard, ledger, out_dir, summary, command, uploads,
         if folder not in made:
             rt.mkdir(folder)
             made.add(folder)
-        rt.put(target, local.read_bytes())
+        rt.put(target, local)
     config['meta']['launched'] = time.time()
     config['meta']['setup_seconds'] = round(config['meta']['launched'] - created, 1)
     rt.put(f'{job}/ctl/config.json', json.dumps(config).encode())
     log(f'启动任务：{command.replace(PULL, "")}' + (f'（帧 {ranges_text(frames)}）' if frames else ''))
-    result = colab.mcp('execute_code', {'runtime': name, 'code': LAUNCH.format(job=job)}, timeout=180)
-    if 'CLAUDE_AGENT_READY' not in json.dumps(result):
-        raise Fail('启动任务没有回应：' + json.dumps(result, ensure_ascii=False)[:500])
-    return att
+    for attempt in range(3):  # LAUNCH checks the agent's pid first, so calling it again is safe
+        try:
+            result = colab.mcp('execute_code', {'runtime': name, 'code': LAUNCH.format(job=job)}, timeout=180)
+            if 'CLAUDE_AGENT_READY' not in json.dumps(result):
+                raise Fail('启动任务没有回应：' + json.dumps(result, ensure_ascii=False)[:500])
+            return att
+        except Fail as e:
+            if attempt == 2:
+                raise
+            log(f'启动任务第 {attempt + 1} 次失败，{5 * (attempt + 1)} 秒后再试：{e}')
+            time.sleep(5 * (attempt + 1))
+
+
+def forget_if_never_made(colab, guard, name):
+    """A create that Colab refused made nothing: keep its name out of the clean-up report, which would
+    otherwise list a "deleted" runtime for every try while waiting for a GPU."""
+    try:
+        if colab.exists(name):
+            return
+    except (ApiError, Fail):
+        return  # cannot tell: leave it to the guard
+    guard.names.remove(name)
+
+
+def state_file():
+    return Path(os.environ.get('COLAB_GPU_STATE') or Path.home() / '.cache' / 'colab-gpu' / 'out_dirs.json')
+
+
+def remember_out_dir(out_dir):
+    """Note where this machine keeps a job's ledger, so `wait` without a name finds this machine's jobs."""
+    path = state_file()
+    try:
+        dirs = json.loads(path.read_text())
+    except (OSError, ValueError):
+        dirs = []
+    dirs = [d for d in dirs if d != str(out_dir)][-49:] + [str(out_dir)]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dirs, ensure_ascii=False))
+    except OSError as e:
+        log(f'提醒：记不下任务目录（{e}），之后 wait 要写上任务名。')
+
+
+def local_jobs():
+    """Ids of runtimes that ledgers on this machine (or in the project's shared renders folder) say are
+    still open: the jobs this session's runs started, as opposed to other sessions' jobs on the account."""
+    try:
+        dirs = set(json.loads(state_file().read_text()))
+    except (OSError, ValueError, TypeError):
+        dirs = set()
+    with contextlib.suppress(OSError):
+        dirs.update(str(d) for d in default_out_dir('x', stable=True).parent.iterdir() if d.is_dir())
+    rids = set()
+    for d in dirs:
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            rids.update(json.loads((Path(d) / '.colab-gpu.json').read_text()).get('open', {}))
+    return rids
 
 
 def see_through(att, guard, summary, until):
@@ -1023,14 +1218,64 @@ def see_through(att, guard, summary, until):
         summary.update(state=status['state'], exit_code=status.get('exit_code'))
         att.fetch()
         att.logs()
-    except Gone:
+    except (Gone, Interrupted):
         raise
-    except Fail:
+    except Exception:  # anything else, expected or not: bring the finished frames home first
         if not detached:
             att.rescue()
         raise
     if detached:
         guard.names.append(att.config['runtime'])  # outputs are home: now it may go
+
+
+def local_time(epoch):
+    """An ISO 8601 time with its UTC offset: a cloud container runs on UTC, the person may not."""
+    return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec='minutes')
+
+
+def note_error(summary, e):
+    """Record an exception in the SUMMARY: its text, its kind, and the next step when it names one."""
+    summary['error'] = str(e) if isinstance(e, (Fail, ApiError)) else f'内部错误：{type(e).__name__}: {e}'
+    summary['kind'] = error_kind(e)
+    if getattr(e, 'next', None):
+        summary['next'] = e.next
+
+
+def error_kind(e):
+    if isinstance(e, Fail):
+        return e.kind
+    if isinstance(e, ApiError) and e.http == 401:
+        return 'credentials'
+    return 'infra'
+
+
+def triage(summary):
+    """`kind` says what went wrong in one word; `ask_human` is true only for the two cases an agent
+    cannot handle by itself: credentials, and a runtime that may still be running unconfirmed."""
+    unconfirmed = [n for n, r in (summary.get('cleanup') or {}).items() if r == 'UNCONFIRMED']
+    state = summary.get('state', '')
+    if unconfirmed:
+        summary['kind'] = 'unconfirmed'
+        summary['next'] = f'{me()} cancel {unconfirmed[0].rsplit("/", 1)[-1]} && {me()} ls'
+    elif 'kind' not in summary:
+        kind = {'budget': 'budget', 'failed': 'job_failed', 'timeout': 'job_failed', 'error': 'infra'}.get(state)
+        if kind:
+            summary['kind'] = kind
+    if summary.get('kind') == 'credentials':
+        summary['next'] = (f'{me()} doctor --setup：把它指出的 SETUP.md 那一步告诉人，请人在云端环境里改好'
+                           '（不要让人把值发进聊天），然后停下。')
+    elif summary.get('kind') == 'no_gpu' and 'next' not in summary:
+        summary['next'] = '过一阵再跑同一条命令，或在 --gpu 里加上 T4。'
+    summary['ask_human'] = summary.get('kind') in ('credentials', 'unconfirmed')
+
+
+_printed = []  # the SUMMARY line, once printed: main() prints one for errors that escape a command
+
+
+def print_summary(summary):
+    triage(summary)
+    _printed.append(summary)
+    print('SUMMARY ' + json.dumps(summary, ensure_ascii=False), flush=True)
 
 
 def finish(summary, att, ledger, guard, code_ok):
@@ -1042,8 +1287,7 @@ def finish(summary, att, ledger, guard, code_ok):
         if guard.report.get(att.config['runtime']) == 'deleted':
             ledger.close(att.rid, time.time())
         if att.config['runtime'] not in guard.report:
-            summary['kept_until'] = time.strftime('%H:%M', time.localtime(
-                att.meta['created'] + att.config['hard_seconds'] + SETUP_SECONDS))
+            summary['kept_until'] = local_time(att.meta['created'] + att.config['hard_seconds'] + SETUP_SECONDS)
     if att:
         summarize(summary, att, ledger, att.meta['rate'])
         summary['outputs_count'] = len(att.fetched)
@@ -1058,10 +1302,12 @@ def finish(summary, att, ledger, guard, code_ok):
                            '大约还要多少 CU，由人决定是否调高 COLAB_MAX_CU。')
     elif summary.get('state') in ('failed', 'timeout') and 'next' not in summary:
         summary['next'] = '看产物目录里的 job.log 找原因，改好再跑。'
+    triage(summary)
     out_dir = Path(summary['out_dir'])
     if out_dir.is_dir():
-        (out_dir / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=1))
-    print('SUMMARY ' + json.dumps(summary, ensure_ascii=False), flush=True)
+        with contextlib.suppress(OSError):
+            (out_dir / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=1))
+    print_summary(summary)
     return 0 if code_ok(summary) else 1
 
 
@@ -1112,17 +1358,13 @@ def release_staged(drive, folder, att, guard):
 
 def cmd_run(a):
     if not (a.script or a.cmd):
-        raise Fail('要给 --script 或 --cmd。')
+        raise Usage('要给 --script 或 --cmd。')
     if not 0 < a.max_minutes <= 690:
-        raise Fail('--max-minutes 要在 0 到 690 之间（Colab 单个实例最多 12 小时）。')
+        raise Usage('--max-minutes 要在 0 到 690 之间（Colab 单个实例最多 12 小时）。')
     if not 0 < a.grace_minutes <= MAX_GRACE_MINUTES:
-        raise Fail(f'--grace-minutes 要在 0 到 {MAX_GRACE_MINUTES} 之间：实例自删的后备办法用的访问令牌只有 1 小时有效，'
+        raise Usage(f'--grace-minutes 要在 0 到 {MAX_GRACE_MINUTES} 之间：实例自删的后备办法用的访问令牌只有 1 小时有效，'
                    '宽限期再长就可能在令牌过期后才动手。')
     a.detached = a.detach
-    if a.max_minutes > SESSION_MINUTES and not a.detached:
-        log(f'任务可能超过 {SESSION_MINUTES} 分钟（Claude 后台命令最多 2 小时）：改用脱离模式，'
-            '调度脚本停了任务也会接着跑，之后用 wait 接上。')
-        a.detached = True
     uploads = [item for spec in a.put for item in local_files(spec)]
     uploads += [(f, posixpath.join('..', 'lib', f.name)) for f in sorted((HERE / 'jobs').iterdir()) if f.is_file()]
     if a.script:
@@ -1138,7 +1380,7 @@ def cmd_run(a):
         requested = ranges_text(requested_set)
         script_text = Path(a.script).read_text(errors='replace') if a.script else ''
         if '{START}' not in command and 'FRAME_START' not in command + script_text:
-            raise Fail('用 --frames 时，命令里要有 {START} 和 {END}（会换成每段的首尾帧），'
+            raise Usage('用 --frames 时，命令里要有 {START} 和 {END}（会换成每段的首尾帧），'
                        '或者脚本读 $FRAME_START、$FRAME_END。')
     out_dir = Path(a.to) if a.to else default_out_dir(a.name, stable=bool(a.frames))
     ledger = Ledger(out_dir)
@@ -1160,7 +1402,7 @@ def cmd_run(a):
                        'frames': {'requested': requested, 'done': requested, 'missing': '无'},
                        'cu': ledger.data['spent_cu']}
             log(f'{requested} 帧都已在 {out_dir}，不用再渲。')
-            print('SUMMARY ' + json.dumps(summary, ensure_ascii=False), flush=True)
+            print_summary(summary)
             return 0
     auth = Auth()
     colab = Colab(auth)
@@ -1171,6 +1413,13 @@ def cmd_run(a):
             uploads, command = stage_for_run(a, drive, uploads, command, Path(workdir.name), summary)
     except Interrupted as e:
         summary['state'] = f'interrupted-{e}'
+    # Detach when following could outlast a Claude background command (2 hours): the job's own time,
+    # plus starting the runtime and the direct uploads, which come before it.
+    upload_minutes = sum(f.stat().st_size for f, _ in uploads) / UPLOAD_BYTES_PER_SECOND / 60
+    if not a.detached and a.max_minutes + SETUP_SECONDS / 60 + upload_minutes > SESSION_MINUTES:
+        log(f'任务连同开机和上传可能超过 {SESSION_MINUTES} 分钟（Claude 后台命令最多 2 小时）：改用脱离模式，'
+            '调度脚本停了任务也会接着跑，之后用 wait 接上。')
+        a.detached = True
     att, guard, restarts, earlier = None, None, 0, []
     while not summary['state'].startswith('interrupted'):
         try:
@@ -1197,17 +1446,23 @@ def cmd_run(a):
                     log(f'{e} 已取回的帧保留，换一台接着渲剩下的 {ranges_text(frames)}（第 {restarts} 次）…')
                     summary.update(state='not-started', restarts=restarts)
                     continue
-            summary.update(error=str(e), state='error')
+            note_error(summary, e)
+            summary['state'] = 'error'
             log(f'出错：{e}')
         except Interrupted as e:
             summary['state'] = f'interrupted-{e}'
             if att and att.config['detached']:
                 summary['next'] = f'{me()} wait {att.rid}'
-        except (Fail, ApiError) as e:
-            summary['error'] = str(e)
+        except Exception as e:  # noqa: BLE001 - whatever it is, clean up and print a SUMMARY
+            if not isinstance(e, (Fail, ApiError)):
+                traceback.print_exc()
+            note_error(summary, e)
             if summary['state'] in ('running', 'not-started'):
                 summary['state'] = 'error'
-            log(f'出错：{e}')
+            log(f'出错：{summary["error"]}')
+            if att and att.config['detached'] and att.config['runtime'] not in guard.names:
+                # The job runs on by itself and is not deleted: pick it up again rather than start another.
+                summary['next'] = f'{me()} wait {att.rid}'
         break
     if att:
         att.fetched[:0] = earlier
@@ -1248,24 +1503,32 @@ def report_estimate(att, ledger, summary, a):
     args[args.index('estimate')] = 'run'
     if '--sample' in args:
         del args[args.index('--sample'):args.index('--sample') + 2]
+    args = [x for x in args if not x.startswith('--sample=')]
     summary['next'] = ('可以直接跑（估算渲的帧已算完成）：' + me() + ' ' + ' '.join(shlex.quote(x) for x in args)) if fits else \
         '降低设置（采样、分辨率、帧数）后换个 --name 再 estimate；装不进就只渲一部分，在回复里说明剩下的要多少 CU。'
 
 
 def find_job(colab, job):
+    """The runtime of the named job. Without a name, the one job that this machine's (or this project's)
+    runs started: never another session's job, which `wait` would end and delete."""
     runtimes = colab.runtimes()
-    mine = [r['name'] for r in runtimes if runtime_deadline(r['name']) is not None]
     if job:
         name = job if job.startswith('runtimes/') else 'runtimes/' + job
         if name not in {r['name'] for r in runtimes}:
-            raise Fail(f'找不到实例 {name}：已经删掉了（任务结束后 keep 时间内没人取，实例会自删），'
-                       f'或名字不对。`{me()} ls` 看现有实例。')
+            raise Usage(f'找不到实例 {name}：已经删掉了（任务结束后 keep 时间内没人取，实例会自删），'
+                        f'或名字不对。`{me()} ls` 看现有实例。')
         return name
-    if len(mine) == 1:
-        return mine[0]
-    if not mine:
-        raise Fail('没有本工具开的实例在跑。')
-    raise Fail('有好几个任务，指定一个：' + ', '.join(n.rsplit('/', 1)[-1] for n in mine))
+    tool = [r['name'] for r in runtimes if runtime_deadline(r['name']) is not None]
+    ours = [n for n in tool if n.rsplit('/', 1)[-1] in local_jobs()]
+    if len(ours) == 1:
+        return ours[0]
+    if ours:
+        raise Usage('这里开过好几个还在跑的任务，写上任务名（SUMMARY 里的 job）：'
+                    + ', '.join(n.rsplit('/', 1)[-1] for n in ours))
+    others = '、'.join(n.rsplit('/', 1)[-1] for n in tool)
+    raise Usage('这台机器和项目的产物目录里没有记录还在跑的任务。' + (
+        f'账号里本工具的实例有：{others}，多半是别的会话的任务，不要动；确实是你的，写上任务名：'
+        f'`{me()} wait <任务>`。' if tool else '账号里也没有本工具开的实例。'))
 
 
 def cmd_wait(a):
@@ -1291,6 +1554,7 @@ def cmd_wait(a):
     att = Attachment(colab, auth, rt, config, out_dir, ledger, a)
     summary = {'name': meta['name'], 'job': rid, 'runtime': name, 'spec': meta['spec'], 'state': 'running',
                'exit_code': None, 'outputs': [], 'out_dir': str(out_dir)}
+    remember_out_dir(out_dir)
     log(f'接上 {rid}（{meta["spec"]}，{"脱离" if config["detached"] else "跟随"}模式），产物存到 {out_dir}')
     guard = None
     try:
@@ -1300,10 +1564,12 @@ def cmd_wait(a):
         summary['state'] = f'interrupted-{e}'
         if config['detached']:
             summary['next'] = f'{me()} wait {rid}'
-    except (Fail, ApiError) as e:
-        summary['error'] = str(e)
+    except Exception as e:  # noqa: BLE001 - whatever it is, clean up and print a SUMMARY
+        if not isinstance(e, (Fail, ApiError)):
+            traceback.print_exc()
+        note_error(summary, e)
         summary['state'] = 'error'
-        log(f'出错：{e}')
+        log(f'出错：{summary["error"]}')
         if config['detached'] and not isinstance(e, Gone):
             summary['next'] = f'{me()} wait {rid}'
     release_staged(Drive(auth), meta.get('drive_tmp'), att, guard)
@@ -1690,23 +1956,35 @@ def cmd_doctor(a):
     return 0
 
 
-def cmd_ls(_a):
+def cmd_ls(a):
+    """One line per runtime on the account; with --json, one JSON object per line for an agent."""
     colab = Colab(Auth())
     rts = colab.runtimes()
+    here = local_jobs()
     for r in rts:
+        rid = r['name'].rsplit('/', 1)[-1]
         deadline = runtime_deadline(r['name'])
-        tag = time.strftime('本工具开的，%H:%M 后可清理', time.localtime(deadline)) if deadline else '不是本工具开的'
+        row = {'name': r['name'], 'job': rid, 'spec': describe(r.get('runtimeSpec', {})), 'mine': deadline is not None,
+               'here': rid in here, 'deadline': local_time(deadline) if deadline else None,
+               'state': None, 'frames_done': None}
         if deadline:
             try:
-                rid = r['name'].rsplit('/', 1)[-1]
                 raw = Runtime(colab, r['name']).read(posixpath.join(REMOTE_ROOT, rid, 'ctl', 'status.json'))
                 st = json.loads(raw) if raw else {}
-                done = sum(s['end'] - s['start'] + 1 for s in st.get('segments', []) if s['state'] == 'done')
-                tag += f'；任务 {st.get("state", "启动中")}' + (f'，已完成 {done} 帧' if st.get('segments') else '')
+                row['state'] = st.get('state', 'starting')
+                if st.get('segments'):
+                    row['frames_done'] = sum(s['end'] - s['start'] + 1 for s in st['segments'] if s['state'] == 'done')
             except (Fail, ApiError, ValueError, KeyError):
                 pass
-        print(f'{r["name"]}  {describe(r.get("runtimeSpec", {}))}  {tag}')
-    if not rts:
+        if a.json:
+            print(json.dumps(row, ensure_ascii=False))
+            continue
+        tag = (f'本工具开的{"（这里开的）" if row["here"] else "（多半是别的会话的，不要动）"}，{row["deadline"]} 后可清理'
+               if deadline else '不是本工具开的')
+        if row['state']:
+            tag += f'；任务 {row["state"]}' + (f'，已完成 {row["frames_done"]} 帧' if row['frames_done'] is not None else '')
+        print(f'{r["name"]}  {row["spec"]}  {tag}')
+    if not rts and not a.json:
         print('没有实例。')
     return 0
 
@@ -1734,7 +2012,8 @@ def main(argv=None):
     d = sub.add_parser('doctor', help='检查凭据、订阅、可用 GPU 和遗留实例')
     d.add_argument('--setup', action='store_true',
                    help='按 SETUP.md 逐步检查一次性设置，指出卡在哪一步（不显示任何凭据）')
-    sub.add_parser('ls', help='列出实例')
+    ls = sub.add_parser('ls', help='列出实例')
+    ls.add_argument('--json', action='store_true', help='每个实例一行 JSON（name、job、spec、mine、here、deadline、state、frames_done）')
     s = sub.add_parser('sweep', help='删除本工具遗留的过期实例')
     s.add_argument('--all-mine', action='store_true', help='删除本工具开的全部实例（含正在跑的）')
     s.add_argument('--everything', action='store_true', help='连本人在浏览器里开的实例一起删（只在本人要求时用）')
@@ -1789,7 +2068,7 @@ def main(argv=None):
     job_args(e)
     e.add_argument('--sample', type=int, default=3, help='试渲几帧（取剩余帧的中间，默认 3）')
     w = sub.add_parser('wait', help='接上在跑的任务：看进度、取产物、结束后删实例；新会话里也能用')
-    w.add_argument('job', nargs='?', help='任务名（claude-d…，SUMMARY 里的 job）；只有一个时可省略')
+    w.add_argument('job', nargs='?', help='任务名（claude-d…，SUMMARY 里的 job）；这里只开过一个时可省略')
     w.add_argument('--for', dest='wait_for', type=float, default=100,
                    help='最多等多少分钟，到点返回 running（脱离模式的任务接着跑；默认 100）')
     w.add_argument('--to', help='产物存到哪（默认用 run 时定的目录）')
@@ -1798,7 +2077,7 @@ def main(argv=None):
     w.add_argument('--tick', type=float, default=10, help=argparse.SUPPRESS)
     w.add_argument('--stall-seconds', type=float, default=150, help=argparse.SUPPRESS)
     c = sub.add_parser('cancel', help='不要这个任务了：马上删掉它的实例')
-    c.add_argument('job', nargs='?', help='任务名；只有一个时可省略')
+    c.add_argument('job', help='任务名（SUMMARY 里的 job）：必须写，免得删掉别的会话的任务')
     a = p.parse_args(argv)
     if getattr(a, 'args', None) and a.args[0] == '--':
         a.args = a.args[1:]
@@ -1808,11 +2087,19 @@ def main(argv=None):
             if not a.frames:
                 p.error('estimate 要配 --frames：它渲其中几帧来量速度。')
             a.detach, a.wait_for, a.first_frames = False, 100, max(1, a.sample)
+    del _printed[:]
     try:
         return {'doctor': cmd_doctor, 'ls': cmd_ls, 'sweep': cmd_sweep, 'run': cmd_run, 'estimate': cmd_run,
                 'wait': cmd_wait, 'cancel': cmd_cancel}[a.cmd_name](a)
-    except (Fail, ApiError) as e:
+    except Exception as e:  # noqa: BLE001 - run, estimate and wait always end with a SUMMARY line
+        if not isinstance(e, (Fail, ApiError)):
+            traceback.print_exc()
         log(f'出错：{e}')
+        if a.cmd_name in ('run', 'estimate', 'wait') and not _printed:
+            summary = {'name': getattr(a, 'name', None) or getattr(a, 'job', None), 'state': 'error',
+                       'exit_code': None, 'outputs': []}
+            note_error(summary, e)
+            print_summary(summary)
         return 1
 
 
