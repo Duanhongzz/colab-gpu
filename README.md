@@ -56,14 +56,14 @@ python3 $G/colab_gpu.py doctor      # 凭据、订阅档位、能用哪些卡、
 python3 $G/colab_gpu.py run --name probe --gpu L4,T4 --script $G/jobs/probe.sh   # 第一次用先体检
 python3 $G/colab_gpu.py estimate …  # 试渲几帧，报预计分钟数和计算单元
 python3 $G/colab_gpu.py run …       # 开实例 → 上传 → 跑 → 取回 → 删实例
-python3 $G/colab_gpu.py run --detach …   # 启动后马上返回，任务在实例上接着跑
+python3 $G/colab_gpu.py run --detach …   # 启动后马上返回，任务在实例上接着跑（约 20 分钟内要 wait 接上）
 python3 $G/colab_gpu.py wait [任务]  # 接上在跑的任务：看进度、取产物、结束后删实例（新会话里也行）
 python3 $G/colab_gpu.py cancel 任务  # 不要了：马上删实例（必须写任务名）
 python3 $G/colab_gpu.py ls [--json]  # 列出账号下的实例和任务进度（--json 每个实例一行 JSON）
 python3 $G/colab_gpu.py sweep       # 删掉本工具遗留的过期实例
 ```
 
-`run` 的流程：清理过期遗留实例 → 超过 5 MB 的 `--put` 先传到 Google Drive（这时还没开实例，不扣单元）→ 按 `--gpu` 顺序申请（拿不到就换下一个；都拿不到就退避重试，最多 `--wait-gpu 30` 分钟）→ 上传其余 `--put` 的文件到实例的 `$IN`，`jobs/` 下的辅助脚本到 `$LIB` → 在实例上后台启动任务（先从 Drive 把大文件拉进 `$IN`） → 每 15 秒看一次进度、每分钟发一次心跳（实例上的看门程序每 4 分钟在内核里跑一次 `pass`，免得 Colab 当实例空闲收回） → 取回 `$OUT` 下的文件 → 销毁实例并确认已删 → 删掉 Drive 上的临时文件（脱离模式下由 `wait` 在任务结束时删）。最后一行 `SUMMARY {...}` 是给代理读的结果：`state` 为 `done` 就成了；`cleanup` 里每个实例都应为 `deleted`；`next` 写着下一步该跑的命令（如果有）；`ask_human` 为 `true` 才需要找人；出了问题时 `kind` 用一个词说是哪一类。`run`、`estimate`、`wait` 不论出什么错（连凭据缺失、参数不对、程序自己的异常也算），最后一行都是 `SUMMARY`。
+`run` 的流程：清理过期遗留实例 → 超过 5 MB 的 `--put` 先传到 Google Drive（这时还没开实例，不扣单元）→ 按 `--gpu` 顺序申请（拿不到就换下一个；都拿不到就退避重试，最多 `--wait-gpu 30` 分钟）→ 上传其余 `--put` 的文件到实例的 `$IN`，`jobs/` 下的辅助脚本到 `$LIB` → 在实例上后台启动任务（先从 Drive 把大文件拉进 `$IN`） → 每 15 秒看一次进度、每分钟发一次心跳、每 4 分钟经 MCP 在实例上跑一次 `pass`（免得 Colab 当实例空闲收回） → 取回 `$OUT` 下的文件 → 销毁实例并确认已删 → 删掉 Drive 上的临时文件（脱离模式下由 `wait` 在任务结束时删）。最后一行 `SUMMARY {...}` 是给代理读的结果：`state` 为 `done` 就成了；`cleanup` 里每个实例都应为 `deleted`；`next` 写着下一步该跑的命令（如果有）；`state` 为 `running` 时 `reclaim_after` 是 Colab 大约从几点起会把没人跟着的实例收回；`ask_human` 为 `true` 才需要找人；出了问题时 `kind` 用一个词说是哪一类。`run`、`estimate`、`wait` 不论出什么错（连凭据缺失、参数不对、程序自己的异常也算），最后一行都是 `SUMMARY`。
 
 `SUMMARY` 的 `kind`：`credentials` 凭据缺失或失效（`ask_human` 为真）；`unconfirmed` 没确认实例已删（`ask_human` 为真，`next` 是 `cancel` 加 `ls`）；`budget` 预算不够；`no_gpu` 拿不到卡；`job_failed` 任务自己报错或超时；`already_running` 这个任务已有实例在跑（`next` 是 `wait`）；`usage` 参数写错；`infra` 网络、实例或工具自己的问题。时间（`kept_until`、`ls` 的截止时间）都是带时区的 ISO 8601，如 `2026-12-13T16:30+08:00`。
 
@@ -91,8 +91,8 @@ Colab 接口不给余额，也不给扣费速率，只能粗估：工具内置�
 
 - **按帧段跑**：`--frames 1-2400`，命令里写 `{START}` `{END}`（换成每段的首尾帧；脚本也能读 `$FRAME_START` `$FRAME_END`）。实例上的看门程序一段一段跑：第一段 5 帧量出速度，之后每段约 `--segment-minutes 10` 分钟；同一台实例连着跑，不会每段重新开机。每段完成就取回本地并记账；某段报错会重试一次。`--frame-files 'frames/####.png'` 告诉工具帧文件长什么样：本地已有的帧算完成。再跑同一条命令只渲还缺的帧。
 - **出错先抢救**：调度出错（实例无响应、网络断太久）时，先让任务停下，用约 90 秒把 `$OUT` 里已渲好的帧取回，再删实例；最后一帧可能没写完，丢掉重渲。Colab 中途收回实例时，按帧段跑的任务会自动换一台接着渲剩下的（最多两次）。
-- **不让 Colab 当成空闲收回**：Colab 看的是实例内核里有没有在跑代码，不看显卡忙不忙；任务在内核外的独立进程里跑，文件上传下载也不算，所以内核约 25 分钟没跑过代码，实例就会被收回（2026-12-13 实测：L4、T4 都在开机后 23–26 分钟被收回，当时正在渲染）。现在实例上的看门程序每 4 分钟在本实例的内核里跑一次空语句 `pass`，从开机一直到实例删掉（包括脱离模式下等人来取产物的那段）；看门程序开始自删时就停下，万一自删失败，Colab 的空闲回收还能兜底。看门程序做不到时（`status.json` 里 `keepalive.error` 有原因），跟随中的 `run` 或 `wait` 改用 Colab MCP 在这台实例上跑 `pass`，在输出里说一句；接上本版本之前开的脱离任务时也这样做。只碰这个任务自己的实例，不会去 ping 账号里别的实例。**不要自己另写保活脚本**。
-- **脱离模式**：`run --detach` 启动后马上返回；`--max-minutes` 加上开机（约 5 分钟）和直传上传的时间超过 110 分钟时，自动用脱离模式（跟到 `--for 100` 分钟就返回 `running`）。脱离的任务不需要心跳，调度脚本停了、会话结束了都接着跑；跑完把产物在实例上留 `--keep-minutes 30` 分钟等人取，没人来就自删。`wait [任务]` 接上：看进度、取回产物、跑完删实例；`wait` 被打断不会删实例，再 `wait` 一次就行。这台机器（或项目共享的 `renders/` 里）只记着一个在跑的任务时，`wait` 可以不写任务名；它不会去接别的会话的任务。`cancel` 必须写任务名。脱离的任务在跟随时出错（比如网络断太久），实例不删、任务接着跑，`SUMMARY` 的 `next` 是 `wait`：照着接上，不要重跑，否则会多开一台。
+- **不让 Colab 当成空闲收回**：Colab 会收回约 25 分钟里没有经 Colab 跑过代码的实例，不管显卡忙不忙（2026-12-13 实测：L4、T4 都在开机后 21–26 分钟被收回，当时正在渲染）。任务在内核外的独立进程里跑，文件上传下载不算；实例自己在内核里跑代码也不算（实测：实例内每 4 分钟在本机内核跑一次代码，L4 照样 21 分钟被收回）；经 Colab MCP 跑的代码算（实测：每 4 分钟一次，T4 渲了 40 分钟以上没被收回）。所以 `run`、`wait`、`estimate` 跟着任务时，每 4 分钟经 MCP 在**这个任务自己的实例**上跑一次 `pass`，取回大文件期间也不停；不会碰账号里别的实例。**不要自己另写保活脚本**。代价是：没有 `run` 或 `wait` 跟着的时候，没人能保活——见下面脱离模式。
+- **脱离模式**：`run --detach` 启动后马上返回；`--max-minutes` 加上开机（约 5 分钟）和直传上传的时间超过 110 分钟时，自动用脱离模式（跟到 `--for 100` 分钟就返回 `running`）。脱离的任务不需要心跳，调度脚本停了也接着跑；但没有 `wait` 跟着时没人保活，Colab 约 20 分钟后就会把实例当空闲收回（`SUMMARY` 的 `reclaim_after` 写着大约从几点起），所以脱离后要马上用后台命令跑 `wait`，它返回 `running` 就再跑一次。会话结束、没人接上而被收回时：按帧段跑的任务已取回的帧都在，重跑同一条命令只渲还缺的帧；其他任务重跑。跑完把产物在实例上留 `--keep-minutes 30` 分钟等人取，没人来就自删。`wait [任务]` 接上：看进度、取回产物、跑完删实例；`wait` 被打断不会删实例，再 `wait` 一次就行。这台机器（或项目共享的 `renders/` 里）只记着一个在跑的任务时，`wait` 可以不写任务名；它不会去接别的会话的任务。`cancel` 必须写任务名。脱离的任务在跟随时出错（比如网络断太久），实例不删、任务接着跑，`SUMMARY` 的 `next` 是 `wait`：照着接上，不要重跑，否则会多开一台。
 - **估算**：`estimate` 参数跟 `run` 一样，加 `--frames`，从剩余帧中间试渲 `--sample 3` 帧，报每帧秒数、开机准备时间、预计分钟数和计算单元，并告诉你能不能装进上限；试渲的帧算完成。`SUMMARY` 的 `next` 就是接下来该跑的 `run` 命令。
 - **产物太大**：超过 `--max-download-mb` 时，把最多的一组图片帧在实例上合成 H.264 视频（能用 NVENC 就用）带回，帧留在实例上；按帧段跑的任务不受影响（帧随段取回）。按帧段跑时视频等帧都回来后在本地合成（`ffmpeg -framerate 24 -i frames/%04d.png -c:v libx264 -crf 18 -pix_fmt yuv420p out.mp4`）。
 
@@ -142,13 +142,13 @@ python3 $G/colab_gpu.py run --name film --gpu L4,T4 --put tools/my-film:my-film 
 | `estimate` 说超过上限，或 `run` 拒绝开（预计超预算） | 降低设置（采样、分辨率、帧数）换个 `--name` 再 `estimate`；实在装不进就只渲一部分，回复里说明剩下的帧要多少计算单元。不要拆成多次 run 绕过上限。 |
 | `state: budget` | 同上：已渲的帧都在，说明还差什么、约多少计算单元。 |
 | `state: partial` | 按 `next` 再跑同一条命令，接着渲还缺的帧。 |
-| `state: running`、被打断（`interrupted-*`）、会话或回合要结束 | 脱离模式的任务在实例上接着跑：之后（或新会话里）`wait [任务]` 接上；`ls` 能看到任务和进度。 |
+| `state: running`、被打断（`interrupted-*`）、会话或回合要结束 | 脱离模式的任务在实例上接着跑，但要在 `reclaim_after` 之前（约 20 分钟内）再 `wait [任务]` 接上，并让它一直跑着，否则 Colab 会把实例当空闲收回；`ls` 能看到任务和进度。来不及接上被收回了：按帧段跑的任务重跑同一条命令，只渲还缺的帧。 |
 | 报错“已经有实例在跑” | 这是同一个任务之前开的：按提示 `wait` 它。别的会话的任务（提醒“不要动它们”）不用管，也不要 `cancel`。 |
 | GPU 拿不到（`TOO_MANY_ACTIVE_RUNTIMES`、没空闲卡） | 工具自己换下一个、退避重试 30 分钟；还不行就过一阵再跑，或加 `T4`。 |
 | `state: failed` | 看产物目录的 `job.log`，改好任务再跑；按帧段跑的已完成帧不重渲。 |
 | Blender 退出码 12 / “找不到 OptiX/CUDA” | 开到了 CPU 规格或驱动有问题：换 `--gpu L4,T4` 重跑，不要加 `ALLOW_CPU=1` 去用 CPU 渲。 |
 | 产物太大 | 工具自动在实例上合成视频带回；只要部分文件就用 `--get`。 |
-| 实例被 Colab 收回（`实例已经不在了`） | 按帧段跑的工具自动换一台接着渲；其他任务重跑一次。工具会自己保活（见上面“不让 Colab 当成空闲收回”），不要另写保活脚本。 |
+| 实例被 Colab 收回（`实例已经不在了`） | 按帧段跑的工具自动换一台接着渲（脱离模式下重跑同一条命令，只渲还缺的帧）；其他任务重跑一次。`run`、`wait` 跟着时工具自己保活（见上面“不让 Colab 当成空闲收回”），不要另写保活脚本；被收回多半是当时没有 `wait` 在跑。 |
 | `error`（实例无响应、网络断） | 有 `next` 就照着跑（脱离的任务是 `wait`）。没有 `next` 时：已抢救的产物在输出目录里；按帧段跑的任务直接再跑同一条命令。不按帧段跑的任务每次都用新的输出目录、预算从零算，重跑前先 `ls` 看看上次的实例还在不在。 |
 
 ## 防止白烧算力的保险
@@ -159,7 +159,7 @@ python3 $G/colab_gpu.py run --name film --gpu L4,T4 --put tools/my-film:my-film 
 4. 无论如何：实例 id 里写着截止时间（`claude-d<分钟>-xxxxxx`），超过就由看门程序自删；下次任何 `run` 或 `sweep` 也会删掉过期的（`SUMMARY` 的 `swept` 列出清理了哪些）。不碰人自己在浏览器里开的实例（除非 `sweep --everything`），也不碰本工具开的、还没过期的别的任务。
 5. 计算单元上限：每个任务的预算换成时间上限，到点停。
 
-Claude 云端的后台命令最长 2 小时、回合结束后会被停：跟随模式的任务要在同一回合里等它跑完；更长的任务用 `--frames` 分段或 `--detach` 加 `wait`。
+Claude 云端的后台命令最长 2 小时、回合结束后会被停：跟随模式的任务要在同一回合里等它跑完；更长的任务用 `--frames` 分段或 `--detach` 加 `wait`。没有 `wait` 跟着时实例约 20 分钟后会被 Colab 收回，所以长任务要么在一个回合里接连 `wait`，要么按帧段跑、被收回后重跑同一条命令接着渲。
 
 ## 实测（2026-12-12，Google AI Pro，L4）
 
@@ -186,7 +186,7 @@ Claude 云端的后台命令最长 2 小时、回合结束后会被停：跟随�
 python3 -m unittest discover -s tests -v
 ```
 
-`tests/mock_colab.py` 按公开的接口文档模拟 Colab API、MCP、实例文件接口、实例本机的 unassign 服务、Google Drive（列文件、建文件夹、断点续传、下载、删除）和 Google 令牌接口，"实例"就是本机进程。`tests/test_colab_gpu.py` 覆盖：正常取回（含 70 MB 分块上传和下载）、分块上传丢回应、只取部分文件、任务报错、超时、SIGTERM、调度脚本被 SIGKILL 后实例自毁、自删持续重试、心跳令牌提前换新、宽限期上限、换卡、不合格的卡不申请、清理只动过期的本工具实例、凭据错误和粘贴错误、doctor；Drive 中转：大文件和目录经 Drive 送达且不走慢路、开实例前就传完、任务报错也删临时文件、续传丢了回应的一块、拉取失败重试、Drive 未启用时退回直传、实例拿到缓存目录、清理只动过期的临时文件。`tests/test_unattended.py` 覆盖：帧段切分和逐段取回、重跑只渲缺的帧、到时间停下并给出下一步、出错时抢救已渲的帧、预算太小不开实例、`--max-cu` 超上限被拒、预算换成时间上限、预计超预算被拒、同一任务不重复开、别的任务不碰、`--detach` 后从新进程 `wait`、`wait --for` 先返回、脱离的任务没人取时自删、`wait` 被打断不删实例、`cancel`、长任务自动脱离、GPU 退避重试与放弃、实例被收回后换一台接着渲、产物太大合成视频、`estimate`、脱离的任务在 `wait` 结束前保留 Drive 上的文件、换的实例再从 Drive 拉一次。`tests/test_review_fixes.py` 是 2026-12-13 代码审查各条问题的回归测试：按帧段跑时 Drive 只拉一次、脱离后令牌过期也不影响后面的帧段、响应体传到一半断开（`IncompleteRead`）会重试而不是崩、任何异常都有 `SUMMARY`、帧段之间一次取回失败不结束任务、取回大文件期间心跳不停、脱离的任务出错时 `next` 是 `wait`、看门程序崩了实例照样自删、取回一半的文件不会留成残帧、`UNCONFIRMED` 给出 `cancel` 命令、`ask_human` 和 `kind`、`cancel` 必须写任务名而 `wait` 不碰别的会话的任务、清理遗留实例失败不挡路、启动任务重试、`ls --json` 和带时区的时间、换卡重试不污染 `cleanup`、`estimate` 的 `next` 去掉 `--sample=N`、开机时间算进自动脱离。`tests/test_keepalive.py` 里模拟的 Colab 会收回内核几秒没跑代码的实例（真的是约 25 分钟）：不保活时忙着的实例也会被收回（修之前的样子）、看门程序保活时任务跑完、脱离后没人管也不被收回、产物等人来取时不被收回、看门程序保活失败时调度脚本改走 MCP、只碰自己的实例、自删开始后不再保活、`wait` 接上旧版看门程序的任务时改走 MCP。`tests/test_setup.py` 覆盖 `doctor --setup`：能查出来的每一步问题（缺变量、格式不对、refresh token 填成访问令牌或授权码、Project ID 填成项目名称、`invalid_client`、`unauthorized_client`、`invalid_grant`、令牌没有 colaboratory 范围、Colab API 没启用、配额项目不能用、免费档开不了显卡），不挡路的提醒（Drive API 没启用、令牌没有 drive.file、没设 COLAB_QUOTA_PROJECT），以及任何凭据都不会被打印。`tests/test_lib_sh.py` 用假的 curl 和 nvidia-smi 检查 `blender_bin` 的校验，以及没有 GPU 时 Blender 任务以退出码 12 停下；开着 Drive 缓存时校验照样成立，第一台实例存进缓存、下一台不连 blender.org 也能用，sha256 对不上的缓存副本不会被下载，`drive.py` 存取往返一致、同一文件只存一份。
+`tests/mock_colab.py` 按公开的接口文档模拟 Colab API、MCP、实例文件接口、实例本机的 unassign 服务、Google Drive（列文件、建文件夹、断点续传、下载、删除）和 Google 令牌接口，"实例"就是本机进程。`tests/test_colab_gpu.py` 覆盖：正常取回（含 70 MB 分块上传和下载）、分块上传丢回应、只取部分文件、任务报错、超时、SIGTERM、调度脚本被 SIGKILL 后实例自毁、自删持续重试、心跳令牌提前换新、宽限期上限、换卡、不合格的卡不申请、清理只动过期的本工具实例、凭据错误和粘贴错误、doctor；Drive 中转：大文件和目录经 Drive 送达且不走慢路、开实例前就传完、任务报错也删临时文件、续传丢了回应的一块、拉取失败重试、Drive 未启用时退回直传、实例拿到缓存目录、清理只动过期的临时文件。`tests/test_unattended.py` 覆盖：帧段切分和逐段取回、重跑只渲缺的帧、到时间停下并给出下一步、出错时抢救已渲的帧、预算太小不开实例、`--max-cu` 超上限被拒、预算换成时间上限、预计超预算被拒、同一任务不重复开、别的任务不碰、`--detach` 后从新进程 `wait`、`wait --for` 先返回、脱离的任务没人取时自删、`wait` 被打断不删实例、`cancel`、长任务自动脱离、GPU 退避重试与放弃、实例被收回后换一台接着渲、产物太大合成视频、`estimate`、脱离的任务在 `wait` 结束前保留 Drive 上的文件、换的实例再从 Drive 拉一次。`tests/test_review_fixes.py` 是 2026-12-13 代码审查各条问题的回归测试：按帧段跑时 Drive 只拉一次、脱离后令牌过期也不影响后面的帧段、响应体传到一半断开（`IncompleteRead`）会重试而不是崩、任何异常都有 `SUMMARY`、帧段之间一次取回失败不结束任务、取回大文件期间心跳不停、脱离的任务出错时 `next` 是 `wait`、看门程序崩了实例照样自删、取回一半的文件不会留成残帧、`UNCONFIRMED` 给出 `cancel` 命令、`ask_human` 和 `kind`、`cancel` 必须写任务名而 `wait` 不碰别的会话的任务、清理遗留实例失败不挡路、启动任务重试、`ls --json` 和带时区的时间、换卡重试不污染 `cleanup`、`estimate` 的 `next` 去掉 `--sample=N`、开机时间算进自动脱离。`tests/test_keepalive.py` 里模拟的 Colab 会收回几秒没经 MCP 跑过代码的实例（真的是约 25 分钟）：不保活时忙着的实例也会被收回（修之前的样子）、`run` 保活到任务跑完、取回大文件期间照样保活、`wait` 给脱离的任务保活、脱离后的 `SUMMARY` 和 `wait --for` 写出 `reclaim_after`、没人 `wait` 的脱离任务会被收回、只碰自己的实例、一次保活失败不影响任务。`tests/test_setup.py` 覆盖 `doctor --setup`：能查出来的每一步问题（缺变量、格式不对、refresh token 填成访问令牌或授权码、Project ID 填成项目名称、`invalid_client`、`unauthorized_client`、`invalid_grant`、令牌没有 colaboratory 范围、Colab API 没启用、配额项目不能用、免费档开不了显卡），不挡路的提醒（Drive API 没启用、令牌没有 drive.file、没设 COLAB_QUOTA_PROJECT），以及任何凭据都不会被打印。`tests/test_lib_sh.py` 用假的 curl 和 nvidia-smi 检查 `blender_bin` 的校验，以及没有 GPU 时 Blender 任务以退出码 12 停下；开着 Drive 缓存时校验照样成立，第一台实例存进缓存、下一台不连 blender.org 也能用，sha256 对不上的缓存副本不会被下载，`drive.py` 存取往返一致、同一文件只存一份。
 
 每次推送和拉取请求都会由 GitHub Actions（`.github/workflows/test.yml`）跑这套测试，不需要任何凭据。
 

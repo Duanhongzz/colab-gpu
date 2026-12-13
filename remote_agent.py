@@ -9,21 +9,15 @@ ctl/status.json, and gives the runtime back to Colab by itself when nobody will:
   keep_seconds after the last heartbeat (a `wait` sends them), then delete the runtime;
 - hard_seconds pass, whatever the driver says: delete the runtime.
 
-Colab reclaims a runtime whose kernel has run no code for about 25 minutes, however busy the job
-keeps the GPU, so until it starts deleting the runtime it runs `pass` in this runtime's own kernel
-every keepalive_seconds (see Keepalive).
-
 Deleting asks the runtime's own management service first (what google.colab.runtime.unassign()
 does: no token needed), then the Colab API with the short-lived access token that the driver
 refreshes in ctl/token.json. Standard library only.
 """
-import glob
 import json
 import os
 import signal
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -34,7 +28,6 @@ CTL = os.path.join(JOB, 'ctl')
 CONFIG = json.load(open(os.path.join(CTL, 'config.json')))
 TICK = CONFIG.get('tick_seconds', 10)
 CURRENT = {'proc': None}  # the job's process, for the crash guard
-KEEPALIVE = []  # the running Keepalive, stopped before any self-delete
 
 
 def write_status(**fields):
@@ -105,8 +98,6 @@ def delete_runtime(reason):
     deadline in the runtime id lets a later sweep delete the runtime should every try fail.
     """
     note('self-delete: ' + reason)
-    for k in KEEPALIVE:  # if every try fails, let Colab's own idle reclaim take the runtime too
-        k.stop()
     attempt = 0
     while True:
         for how in (unassign, api_delete):
@@ -118,98 +109,6 @@ def delete_runtime(reason):
                 note(f'self-delete attempt {attempt + 1} failed ({how.__name__}): {type(exc).__name__}: {exc}')
         time.sleep(min(60, TICK * (attempt + 1)))
         attempt += 1
-
-
-def kernel_files():
-    """Connection files of the runtime's Jupyter kernels, newest first."""
-    folder = os.environ.get('JUPYTER_RUNTIME_DIR') or os.path.expanduser('~/.local/share/jupyter/runtime')
-    files = glob.glob(os.path.join(folder, 'kernel-*.json'))
-    return sorted(files, key=lambda f: os.path.getmtime(f) if os.path.exists(f) else 0, reverse=True)
-
-
-def start_kernel():
-    """Ask the runtime's local Jupyter server for a kernel (it listens without a token)."""
-    host = os.environ.get('COLAB_JUPYTER_IP', '127.0.0.1')
-    port = os.environ.get('KMP_TARGET_PORT', '9000')
-    req = urllib.request.Request(f'http://{host}:{port}/api/kernels', data=b'{"name": "python3"}', method='POST')
-    req.add_header('Content-Type', 'application/json')
-    urllib.request.urlopen(req, timeout=60).read()
-
-
-def ping_kernel():
-    """Run `pass` in one of this runtime's own kernels. Returns the connection file used."""
-    import jupyter_client  # part of every Colab image
-    if not kernel_files():
-        start_kernel()
-        time.sleep(5)
-    errors = []
-    for path in kernel_files()[:3]:
-        kc = jupyter_client.BlockingKernelClient(connection_file=path)
-        try:
-            kc.load_connection_file()
-            kc.start_channels()
-            kc.wait_for_ready(timeout=30)
-            msg_id = kc.execute('pass', silent=False, store_history=False)
-            give_up = time.time() + 30
-            while time.time() < give_up:
-                reply = kc.get_shell_msg(timeout=30)
-                if reply.get('parent_header', {}).get('msg_id') == msg_id:
-                    return os.path.basename(path)
-            raise RuntimeError('no execute_reply')
-        except Exception as exc:  # noqa: BLE001 - try the next kernel
-            errors.append(f'{os.path.basename(path)}: {type(exc).__name__}: {exc}')
-        finally:
-            try:
-                kc.stop_channels()
-            except Exception:
-                pass
-    raise RuntimeError('; '.join(errors) or 'no kernel')
-
-
-class Keepalive:
-    """Colab gives a runtime back when its kernels have run no code for about 25 minutes (measured
-    2026-12-13: L4 and T4 both went at 23-26 minutes), whatever the GPU is doing: the job runs in a
-    process of its own, and file transfers do not count. So while this agent lives, it runs `pass`
-    in the runtime's own kernel every few minutes. It only ever touches this runtime, and the agent
-    still gives the runtime back on its own schedule (max_seconds, keep_seconds, hard_seconds)."""
-
-    def __init__(self, every):
-        self.every = every
-        self.info = {'every': every, 'last_ok': None, 'error': None, 'pings': 0}
-        self.lock = threading.Lock()
-        self.halt = threading.Event()
-
-    def start(self):
-        if self.every > 0:
-            threading.Thread(target=self.loop, daemon=True).start()
-
-    def loop(self):
-        failures = 0
-        while not self.halt.is_set():
-            try:
-                used = ping_kernel()
-                failures = 0
-                with self.lock:
-                    self.info.update(last_ok=time.time(), error=None, pings=self.info['pings'] + 1, kernel=used)
-            except Exception as exc:  # noqa: BLE001 - reported in status.json; the driver pings instead
-                failures += 1
-                with self.lock:
-                    self.info['error'] = f'{type(exc).__name__}: {exc}'[:300]
-                if failures in (1, 10):
-                    note(f'keep-alive failed: {type(exc).__name__}: {exc}')
-            # After a failure, try again sooner: the runtime may be a few minutes from being reclaimed.
-            self.halt.wait(self.every if not failures else min(self.every, 60))
-
-    def stop(self):
-        self.halt.set()
-
-    def status(self):
-        """For status.json. Nothing when switched off, as from an agent older than this, so the driver
-        knows to run the code itself."""
-        if self.every <= 0:
-            return {}
-        with self.lock:
-            return {'keepalive': dict(self.info)}
 
 
 class Segments:
@@ -255,9 +154,6 @@ def main():
     detached = CONFIG.get('detached', False)
     state, exit_code, ended = 'running', None, None
     proc, seg, segments, retried = None, None, [], set()
-    keepalive = Keepalive(CONFIG.get('keepalive_seconds', 240))
-    KEEPALIVE.append(keepalive)
-    keepalive.start()
 
     def launch():
         nonlocal proc, seg
@@ -318,12 +214,12 @@ def main():
         beat = max(mtime('heartbeat'), started)
         quiet = now - beat
         write_status(state=state, exit_code=exit_code, started=started, ended=ended, heartbeat_age=round(quiet, 1),
-                     detached=detached, segments=segments, **keepalive.status())
+                     detached=detached, segments=segments)
         if not detached and quiet > CONFIG['grace_seconds']:
             stop(proc)
             write_status(state='orphaned' if state == 'running' else state, exit_code=proc.poll(),
                          started=started, ended=ended or time.time(), heartbeat_age=round(quiet, 1),
-                         detached=detached, segments=segments, **keepalive.status())
+                         detached=detached, segments=segments)
             delete_runtime(f'no heartbeat for {quiet:.0f}s')
             return
         if detached and state != 'running' and now - max(ended, beat) > CONFIG.get('keep_seconds', 1800):
