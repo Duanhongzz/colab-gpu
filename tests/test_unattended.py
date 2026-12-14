@@ -56,8 +56,8 @@ class Unattended(DriverTest):
 
 class Frames(Unattended):
     def test_segments_are_fetched_and_credited(self):
-        p, s = self.run_driver(self.run_args(self.frames_job(), '--frames', '1-12', '--first-frames', '2',
-                                             '--segment-minutes', '0.005', '--frame-files', 'frames/####.png'))
+        p, s = self.run_driver(self.run_args(self.frames_job(delay=0.4), '--frames', '1-12', '--first-frames', '2',
+                                             '--segment-minutes', '0.03', '--frame-files', 'frames/####.png'))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(s['state'], 'done')
         self.assertEqual(s['frames'], {'requested': '1-12', 'done': '1-12', 'missing': '无'})
@@ -97,7 +97,8 @@ class Frames(Unattended):
         self.assertEqual(s['state'], 'partial', p.stdout)
         done = s['frames']['done']
         self.assertTrue(done.startswith('1-'), done)
-        self.assertIn('同一条命令再跑一次', s['next'])
+        self.assertIn('跑 next（同一条命令）', s['hint'])
+        self.assertTrue(s['next'].startswith('python3 ') and ' run ' in s['next'], s['next'])  # a command, no prose
         self.assert_no_live_runtimes()
 
     def test_frames_need_placeholders(self):
@@ -263,6 +264,7 @@ class SelfHealing(Unattended):
         # The first runtime vanishes (as when Colab takes it back) while rendering frame 5.
         reclaim = ('if [ "$FRAME_START" -le 5 ] && [ "$FRAME_END" -ge 5 ] && [ ! -e "$JOB/../reclaimed" ]; then\n'
                    '  touch "$JOB/../reclaimed"\n'
+                   '  sleep 2\n'  # frames 1-4 are fetched meanwhile: segments follow one another at once
                    '  python3 -c "import os,urllib.request as u; u.urlopen(u.Request(\'http://\'+os.environ[\'TBE_RUNTIME_ADDR\']+\'/unassign\', data=b\'\'))"\n'
                    '  sleep 30\nfi\n')
         p, s = self.run_driver(self.run_args(self.frames_job(extra=reclaim), '--frames', '1-8', '--first-frames', '2',

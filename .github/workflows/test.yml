@@ -16,4 +16,5 @@ jobs:
       # Standard library only, against tests/mock_colab.py: no Google account or secrets involved.
       # ffmpeg for the test that turns oversized frame outputs into a video (skipped without it).
       - run: sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg >/dev/null
-      - run: python3 --version && python3 -m unittest discover -s tests -v
+      # Several tests at a time (they mostly wait): about a minute instead of seven.
+      - run: python3 --version && python3 tests/parallel.py

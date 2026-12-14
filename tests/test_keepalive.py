@@ -64,7 +64,7 @@ class Keepalive(Unattended):
         p, s = self.run_driver(self.run_args(self.long_job(6 * IDLE), '--detach', '--keepalive', '1'))
         p, w = self.drive('wait', s['job'], '--for', '0.03')
         self.assertEqual(w['state'], 'running', p.stdout)
-        self.assertEqual(w['next'], s['next'])
+        self.assertEqual(w['next'], s['next'] + ' --for 0.03')  # the next round comes back as fast
         self.assertIn('reclaim_after', w)
         self.assertGreaterEqual(w['reclaim_after'], s['reclaim_after'])
 

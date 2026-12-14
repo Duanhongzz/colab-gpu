@@ -271,7 +271,8 @@ class AgentExperience(Unattended):
         self.state.fail.update({'L4', 'T4'})
         p, s = self.run_driver(self.run_args(self.job('true\n'), '--wait-gpu', '0'))
         self.assertEqual((s['kind'], s['ask_human']), ('no_gpu', False), p.stdout)
-        self.assertIn('T4', s['next'])
+        self.assertIn('T4', s['hint'])
+        self.assertIn(' run ', s['next'])  # the same command again
 
     def test_10_cancel_needs_a_name(self):
         p = subprocess.run([sys.executable, str(DRIVER), 'cancel'], env=self.env, capture_output=True, text=True)
