@@ -134,7 +134,7 @@ python3 /opt/colab-gpu/colab_gpu.py doctor --setup
 **做对了的样子：**最后一行是「一次性设置都做好了」。再跑一次体检任务：
 
 ```bash
-python3 /opt/colab-gpu/colab_gpu.py run --name probe --gpu L4,T4 --script /opt/colab-gpu/jobs/probe.sh
+python3 /opt/colab-gpu/colab_gpu.py run --for 8 --name probe --script /opt/colab-gpu/jobs/probe.sh
 ```
 
 **常见坑：**值前后多了空格、引号，或者从 Playground 请求行里复制密钥时带上了 `&scope=…`。工具会自动纠正并提醒，但最好回到环境设置里改干净。开机脚本读不到环境变量，所以凭据不会进入安装过程。

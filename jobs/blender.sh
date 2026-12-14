@@ -3,10 +3,10 @@
 # {IN}, {OUT} and {GPU} replaced by the input folder, the output folder and a script that turns on
 # OptiX/CUDA. Run from the Claude session (G = the folder of this repo), for example:
 #
-#   python3 $G/colab_gpu.py run --name scene --put scene.blend \
-#       --script $G/jobs/blender.sh -- scene.blend -P {GPU} -o {OUT}/frames/#### -a
+#   python3 $G/colab_gpu.py run --for 8 --name scene --put scene.blend \
+#       --script $G/jobs/blender.sh -- scene.blend -o {OUT}/frames/#### -a
 #
-#   python3 $G/colab_gpu.py run --name film --put tools/my-film:my-film \
+#   python3 $G/colab_gpu.py run --for 8 --name film --put tools/my-film:my-film \
 #       --put fonts/NotoSerifSC.ttf --env ENCODE=frames/wide/%04d.png:12:wide.mp4 \
 #       --script $G/jobs/blender.sh -- \
 #       --factory-startup --python-exit-code 11 -P my-film/render.py -- --film --out {OUT}/frames ...

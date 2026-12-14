@@ -136,7 +136,7 @@ The client ID is `COLAB_CLIENT_ID` and the client secret is `COLAB_CLIENT_SECRET
 **When it worked:** the last line says the one-time setup is done (一次性设置都做好了). Then run the probe job once:
 
 ```bash
-python3 /opt/colab-gpu/colab_gpu.py run --name probe --gpu L4,T4 --script /opt/colab-gpu/jobs/probe.sh
+python3 /opt/colab-gpu/colab_gpu.py run --for 8 --name probe --script /opt/colab-gpu/jobs/probe.sh
 ```
 
 **Common pitfall:** spaces or quotes around a value, or a secret copied from the Playground request line together with `&scope=…`. The tool fixes these and warns you, but it is better to clean them up in the environment settings. The setup script cannot read environment variables, so your credentials never take part in the install.

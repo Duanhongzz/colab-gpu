@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # What does this Colab runtime really offer? GPU, NVENC encoders, Blender Cycles GPU vs CPU, EEVEE.
-#   python3 $G/colab_gpu.py run --name probe --gpu L4,T4 --script $G/jobs/probe.sh
+#   python3 $G/colab_gpu.py run --for 8 --name probe --script $G/jobs/probe.sh
 # Writes $OUT/probe.txt. Set PROBE_BLENDER=0 to skip the Blender part.
 set -uo pipefail
 source "$LIB/lib.sh"

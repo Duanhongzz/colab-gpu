@@ -229,7 +229,15 @@ def main():
             stop(proc)
             delete_runtime('hard deadline passed')
             return
-        time.sleep(TICK)
+        if state == 'running':
+            # Wake the moment the job (or a frame segment) ends, not up to a tick later: status.json says
+            # so at once and the next segment starts at once. The stop file is still looked at every tick.
+            try:
+                proc.wait(TICK)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            time.sleep(TICK)
 
 
 def crashed(exc):

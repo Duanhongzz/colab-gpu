@@ -59,6 +59,7 @@ class State:
         self.idle_reclaim = None    # seconds
         self.kernel_activity = {}   # runtime name -> when code last ran in one of its kernels
         self.kernel_runs = {}       # runtime name -> execute_code calls through MCP (what counts)
+        self.requests = []          # (method, path) of every request, in order: tests count round trips
         # One-time setup (SETUP.md), for doctor --setup:
         self.client_id = '1-id.apps.googleusercontent.com'  # other client IDs get invalid_client
         self.scope = ('https://www.googleapis.com/auth/colaboratory '
@@ -130,6 +131,7 @@ def make_handler(state, base):
         def route(self, method):
             u = urlsplit(self.path)
             path, q = u.path, parse_qs(u.query)
+            state.requests.append((method, path))
             if path == '/token' and method == 'POST':
                 form = parse_qs(self.body().decode())
                 with state.lock:
