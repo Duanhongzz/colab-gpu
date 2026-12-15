@@ -14,7 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Standard library only, against tests/mock_colab.py: no Google account or secrets involved.
-      # ffmpeg for the test that turns oversized frame outputs into a video (skipped without it).
-      - run: sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg >/dev/null
+      # ffmpeg for the test that turns oversized frame outputs into a video, python3-zstandard (which a
+      # Colab runtime has) for the tests of the fast Blender copy; both are skipped without them.
+      - run: sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg python3-zstandard >/dev/null
       # Several tests at a time (they mostly wait): about a minute instead of seven.
       - run: python3 --version && python3 tests/parallel.py

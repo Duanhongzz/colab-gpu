@@ -50,13 +50,15 @@ DRIVE_HOME = 'colab-gpu'  # Drive folder: tmp/ for staged --put files, cache/ fo
 DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file'
 FOLDER_MIME = 'application/vnd.google-apps.folder'
 CHUNK = 8 << 20           # bytes of file data per upload request: ~40 s at the measured 0.2 MB/s
-BUNDLE_FILES = 8          # fetching this many files or more: tar them on the runtime and fetch one file
+FETCH_THREADS = 8         # files brought home at a time: 40 files of 50 KB in 1.2 s instead of 4.3 (T4, 2026-12-15)
+BUNDLE_FILES = 64         # fetching this many files or more: tar them on the runtime and fetch one file
 KEEPALIVE_SECONDS = 240   # how often run/wait run code on the runtime over MCP: Colab reclaims it ~25 minutes
 IDLE_RECLAIM_MINUTES = 20  # after code last ran through Colab (21-26 measured); this leaves a margin
 UNFOLLOWED_MINUTES = 30   # a runtime nobody follows is charged to at most this long after it was last seen
 SAME_ERROR_LIMIT = 3      # a followed job that ends a command with the same error this often: stop saying `wait`
 MAX_GRACE_MINUTES = 45    # the heartbeat token must outlive the grace period, and Google's last 60 minutes
-FAST_POLL_SECONDS = 2     # how often a job is looked at when it has just started; grows to --poll (15 s)
+FAST_POLL_SECONDS = 2     # how often a job is looked at when it has just started; grows to --poll (5 s)
+MCP_QUOTA_WAIT = float(os.environ.get('COLAB_GPU_MCP_QUOTA_WAIT', 20))  # seconds between tries, see Colab.mcp
 STARTED = time.time()     # --for counts from here, so a command is back within the minutes it was given
 GRPC = {3: 'INVALID_ARGUMENT', 4: 'DEADLINE_EXCEEDED', 5: 'NOT_FOUND', 6: 'ALREADY_EXISTS',
         7: 'PERMISSION_DENIED', 8: 'RESOURCE_EXHAUSTED', 9: 'FAILED_PRECONDITION', 13: 'INTERNAL',
@@ -294,6 +296,19 @@ class Colab:
             raise
 
     def mcp(self, tool, arguments, timeout=660):
+        """One tool call on Colab's MCP endpoint. Colab allows an account only a few code executions a
+        minute, across every session that uses it (the fifth within a minute was refused, 2026-12-15),
+        and a refused call has run nothing: wait for the minute to pass and send it again."""
+        for attempt in range(5):
+            try:
+                return self._mcp(tool, arguments, timeout)
+            except Fail as e:
+                if 'Quota exceeded' not in str(e) or attempt == 4:
+                    raise
+                log(f'Colab 限制了每分钟执行代码的次数，{MCP_QUOTA_WAIT:.0f} 秒后再试（第 {attempt + 1} 次）。')
+                time.sleep(MCP_QUOTA_WAIT)
+
+    def _mcp(self, tool, arguments, timeout):
         body = {'jsonrpc': '2.0', 'id': str(uuid.uuid4()), 'method': 'tools/call',
                 'params': {'name': tool, 'arguments': arguments}}
         headers = dict(self.auth.headers(), accept='application/json, text/event-stream')
@@ -474,6 +489,39 @@ class Runtime:
             else:
                 modified = item.get('last_modified')
                 yield item['path'], item.get('size') or 0, parse_time(modified) if modified else None
+
+
+def parallel(fn, items, stop=None, threads=None):
+    """fn(item) for every item, several at a time. Returns, in the order of `items`, one (result, error)
+    each; (None, None) for items not started because `stop` (a threading.Event) was set meanwhile.
+    The threads are daemons and are not waited for when a signal ends the command: deleting the runtime
+    must not wait for a download."""
+    results = [(None, None)] * len(items)
+    todo = list(range(len(items)))[::-1]
+    stop = stop or threading.Event()
+
+    def work():
+        while not stop.is_set():
+            try:
+                i = todo.pop()
+            except IndexError:
+                return
+            try:
+                results[i] = (fn(items[i]), None)
+            except Exception as e:  # noqa: BLE001 - handed to the caller, in order
+                results[i] = (None, e)
+
+    workers = [threading.Thread(target=work, daemon=True)
+               for _ in range(min(max(1, threads or FETCH_THREADS), len(items)))]
+    for w in workers:
+        w.start()
+    try:
+        for w in workers:
+            w.join()
+    except BaseException:
+        stop.set()
+        raise
+    return results
 
 
 class Guard:
@@ -763,6 +811,11 @@ def default_out_dir(label, stable=False):
     return base / label if stable else base / f'{time.strftime("%Y%m%d-%H%M")}-{label}'
 
 
+def is_preview(env):
+    """--env PREVIEW=1 (anything but empty or 0), as jobs/lib.sh reads it."""
+    return dict(env).get('PREVIEW', '0') not in ('', '0')
+
+
 def local_files(spec):
     """--put LOCAL[:REMOTE] -> [(local file, path under in/)]."""
     local, _, remote = spec.partition(':')
@@ -994,22 +1047,38 @@ class Attachment:
         with self.keepalive():
             if len(new) >= self.a.bundle_files > 0 and not rescue:
                 new = self.bundle(new, when)
-            for p, rel, size in new:
+            # Several at a time: a request costs the same wait whatever its size, and the runtime sends
+            # eight files as fast as one.
+            stop = threading.Event()
+
+            def one(item):
+                p, rel, size = item
                 if rescue and time.time() > deadline:
-                    log('抢救时间到，剩下的不取了。')
-                    complete = False
-                    break
+                    return False
                 try:
                     self.rt.download(p, self.out_dir / rel, size)
                 except Gone:
+                    stop.set()
                     raise
                 except Fail as e:
                     if not (lenient or rescue):
+                        stop.set()  # the files already on their way still come; no new ones start
                         raise
                     log(f'{rel} 这次没取回（{e}），' + ('先跳过。' if rescue else '下一轮再取。'))
-                    complete = False
+                    return None
+                return True
+
+            failed = None
+            for (p, rel, size), (ok, error) in zip(new, parallel(one, new, stop, getattr(self.a, "fetch_threads", None))):
+                if ok:
+                    self.got(rel, when)
                     continue
-                self.got(rel, when)
+                complete = False
+                failed = failed or error
+            if failed:
+                raise failed
+            if rescue and time.time() > deadline and not complete:
+                log('抢救时间到，剩下的不取了。')
         if complete and finished:
             self.ledger.add_done(f for s, e in finished for f in range(s, e + 1))
             self.credited.update(finished)
@@ -1038,9 +1107,11 @@ class Attachment:
                 names.append(rel)
 
     def bundle(self, files, when):
-        """Many files to bring home: each costs a request (about 1 s each, measured 2026-12-13 on L4:
-        200 files of 50 KB took 3 minutes, one 100 MB file 8 s; 433 frames once took over 2 minutes and
+        """A great many files to bring home: each costs a request (0.1 s on 2026-12-15, but about 1 s
+        on 2026-12-13, when 200 files of 50 KB took 3 minutes one by one and 433 frames took so long that
         the runtime went mid-way). So tar them on the runtime, fetch the one archive, unpack it here.
+        The tar costs one code execution (2 s and one of the few Colab allows a minute), so fewer than
+        BUNDLE_FILES come one by one, FETCH_THREADS at a time, which is faster.
         Returns the files still to fetch one by one: none, or all of them if bundling failed."""
         job = '/' + self.job.lstrip('/')
         tag = uuid.uuid4().hex[:8]
@@ -1426,6 +1497,7 @@ def send_job(att, uploads):
                     ensure_ascii=False)
                 if 'CLAUDE_AGENT_READY' not in result:
                     raise Fail('启动任务没有回应：' + result[:500])
+                att.last_kernel_ping = time.time()  # the launch was code run through Colab: no ping yet
                 return
             except Fail as e:
                 if attempt == 2:
@@ -1850,9 +1922,16 @@ def cmd_run(a):
         if '{START}' not in command and 'FRAME_START' not in command + script_text:
             raise Usage('用 --frames 时，命令里要有 {START} 和 {END}（会换成每段的首尾帧），'
                         "或者脚本读 $FRAME_START、$FRAME_END。Blender 写成 -s '{START}' -e '{END}' -a。")
-    out_dir = Path(a.to) if a.to else default_out_dir(a.name, stable=bool(a.frames))
+    # --env PREVIEW=1 (jobs/lib.sh) renders small, rough frames. They must never pass for the real ones,
+    # which a later run with the same name would otherwise skip as done: a folder of their own.
+    preview = is_preview(a.env)
+    out_dir = Path(a.to) if a.to else default_out_dir(a.name + ('-preview' if preview else ''), stable=bool(a.frames))
     ledger = Ledger(out_dir)
     if a.frames:
+        if ledger.data.get('preview', preview) != preview:
+            raise Usage(f'{out_dir} 里是' + ('正式渲的帧' if preview else '预览帧（PREVIEW=1 渲的）') +
+                        '，不能跟这次的混在一起：换个 --name 或 --to。')
+        ledger.data['preview'] = preview
         ledger.data['requested'] = requested
         print_fp = fingerprint(command, uploads)
         if ledger.data.get('fingerprint') not in (None, print_fp):
@@ -2586,6 +2665,8 @@ GUIDE = """colab-gpu：在 Claude 云端会话里借一台 Colab 显卡跑一个
     python3 $G/colab_gpu.py run --for 8 --name scene --put scene.blend --frames 1-240 \\
       --frame-files 'frames/####.png' --script $G/jobs/blender.sh -- \\
       scene.blend -o '{OUT}/frames/####' -s '{START}' -e '{END}' -a
+  先预览再正式渲：上面的命令加 --env PREVIEW=1（半分辨率、四分之一采样、降噪，每帧快约 9 倍，帧存到
+  <任务名>-preview）；正式渲动画可加 --env PERSISTENT_DATA=1（画面不变，省两成多，更占显存）。
   一次渲完，在实例上合成视频，只取视频：
     python3 $G/colab_gpu.py run --for 8 --name scene --put scene.blend \\
       --env 'ENCODE=frames/*.png:24:scene.mp4' --get '*.mp4' \\
@@ -2675,11 +2756,12 @@ def main(argv=None):
         r.add_argument('--parallel', action='store_true', help='这个任务已有实例在跑时仍然再开一台')
         r.add_argument('--wait-gpu', type=float, default=30,
                        help='候选 GPU 都拿不到时，退避重试最多多少分钟（默认 30，0 不等；不会超过 --for）')
-        r.add_argument('--poll', type=float, default=15, help=argparse.SUPPRESS)
+        r.add_argument('--poll', type=float, default=5, help=argparse.SUPPRESS)
         r.add_argument('--report', type=float, default=60, help=argparse.SUPPRESS)
         r.add_argument('--tick', type=float, default=10, help=argparse.SUPPRESS)
         r.add_argument('--keepalive', type=float, default=KEEPALIVE_SECONDS, help=argparse.SUPPRESS)
         r.add_argument('--bundle-files', type=int, default=BUNDLE_FILES, help=argparse.SUPPRESS)
+        r.add_argument('--fetch-threads', type=int, default=FETCH_THREADS, help=argparse.SUPPRESS)
         r.add_argument('--stall-seconds', type=float, default=150, help=argparse.SUPPRESS)
         r.add_argument('args', nargs=argparse.REMAINDER, help='-- 之后：传给 --script 的参数')
 
@@ -2701,11 +2783,12 @@ def main(argv=None):
     w.add_argument('--get', action='append', metavar='通配符',
                    help='这次只取回 $OUT 下匹配的文件，可多次（默认按 run 时定的）')
     w.add_argument('--max-download-mb', type=float, help='这次的下载上限（默认按 run 时定的）；产物超过上限取不回时用')
-    w.add_argument('--poll', type=float, default=15, help=argparse.SUPPRESS)
+    w.add_argument('--poll', type=float, default=5, help=argparse.SUPPRESS)
     w.add_argument('--report', type=float, default=60, help=argparse.SUPPRESS)
     w.add_argument('--tick', type=float, default=10, help=argparse.SUPPRESS)
     w.add_argument('--stall-seconds', type=float, default=150, help=argparse.SUPPRESS)
     w.add_argument('--bundle-files', type=int, default=BUNDLE_FILES, help=argparse.SUPPRESS)
+    w.add_argument('--fetch-threads', type=int, default=FETCH_THREADS, help=argparse.SUPPRESS)
     c = sub.add_parser('cancel', help='不要这个任务了：马上删掉它的实例')
     c.add_argument('job', help='任务名（SUMMARY 里的 job）：必须写，免得删掉别的会话的任务')
     a = p.parse_args(argv)

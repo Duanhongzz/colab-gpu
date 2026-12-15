@@ -10,6 +10,7 @@
 """
 import json
 import os
+import time
 import subprocess
 import sys
 import tempfile
@@ -32,7 +33,7 @@ class Bundles(Unattended):
         script = self.job('mkdir -p "$OUT/shots/a"\n'
                           'for i in $(seq 1 30); do printf "file $i" > "$OUT/shots/a/$i.jpg"; done\n'
                           'echo log > "$OUT/notes.txt"\n')
-        p, s = self.run_driver(self.run_args(script))
+        p, s = self.run_driver(self.run_args(script, '--bundle-files', '8'))
         self.assertEqual((p.returncode, s['state']), (0, 'done'), p.stdout + p.stderr)
         self.assertIn('31 个文件', p.stdout)
         self.assertIn('打成一个包取回', p.stdout)
@@ -45,6 +46,28 @@ class Bundles(Unattended):
         self.assertEqual(list(self.remote_ctl(s['job']).glob('bundle-*')), [])
         self.assert_no_live_runtimes()
 
+    def test_dozens_of_files_come_several_at_a_time_without_a_bundle(self):
+        # Under BUNDLE_FILES (64) the files come straight from the runtime, FETCH_THREADS at a time: no
+        # code execution on the runtime, of which Colab allows only a few a minute.
+        script = self.job('mkdir -p "$OUT/a/b"\nfor i in $(seq 1 40); do printf "file $i" > "$OUT/a/b/$i.jpg"; done\n')
+        runs = dict(self.state.kernel_runs)
+        self.state.slow_files = 0.3   # one by one this would take 12 s
+        started = time.time()
+        p, s = self.run_driver(self.run_args(script))
+        self.assertEqual((p.returncode, s['state'], s['outputs_count']), (0, 'done', 40), p.stdout + p.stderr)
+        self.assertNotIn('打成一个包', p.stdout)
+        for i in range(1, 41):
+            self.assertEqual((self.root / 'out' / 'a' / 'b' / f'{i}.jpg').read_text(), f'file {i}')
+        self.assertLess(time.time() - started, 11, p.stdout)
+        self.assertEqual(sum(self.state.kernel_runs.values()) - sum(runs.values()), 1, 'only the launch ran code')
+        self.assert_no_live_runtimes()
+
+    def test_a_great_many_files_still_come_as_one_bundle(self):
+        script = self.job('for i in $(seq 1 70); do printf "file $i" > "$OUT/$i.jpg"; done\n')
+        p, s = self.run_driver(self.run_args(script))
+        self.assertEqual((p.returncode, s['state'], s['outputs_count']), (0, 'done', 70), p.stdout + p.stderr)
+        self.assertIn('打成一个包取回', p.stdout)
+
     def test_few_files_are_fetched_one_by_one(self):
         script = self.job('for i in 1 2 3; do echo $i > "$OUT/f$i"; done\n')
         p, s = self.run_driver(self.run_args(script))
@@ -54,7 +77,8 @@ class Bundles(Unattended):
 
     def test_frame_segments_come_home_in_bundles_and_are_credited(self):
         p, s = self.run_driver(self.run_args(self.frames_job(delay=0.02), '--frames', '1-40', '--first-frames', '10',
-                                             '--segment-minutes', '0.01', '--frame-files', 'frames/####.png'))
+                                             '--segment-minutes', '0.01', '--frame-files', 'frames/####.png',
+                                             '--bundle-files', '8'))
         self.assertEqual((p.returncode, s['state']), (0, 'done'), p.stdout + p.stderr)
         self.assertIn('打成一个包取回', p.stdout)
         self.assertEqual(s['frames']['missing'], '无')
@@ -76,7 +100,7 @@ class Bundles(Unattended):
         os.environ['PATH'] = f'{fake}:{old}'
         try:
             script = self.job('for i in $(seq 1 12); do echo $i > "$OUT/f$i"; done\n')
-            p, s = self.run_driver(self.run_args(script))
+            p, s = self.run_driver(self.run_args(script, '--bundle-files', '8'))
         finally:
             os.environ['PATH'] = old
         self.assertEqual((p.returncode, s['state']), (0, 'done'), p.stdout + p.stderr)

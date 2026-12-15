@@ -288,6 +288,7 @@ class Review1215(Unattended):
             self.reclaim()
         threading.Thread(target=reclaim_when_the_last_frame_is_home, daemon=True).start()
         p, s = self.run_driver(self.run_args(script, '--frames', '1-5', '--first-frames', '1', '--bundle-files', '0',
+                                             '--fetch-threads', '1',  # in order: the frames, then the note
                                              '--segment-minutes', '0.0001', '--frame-files', 'frames/####.png'),
                                timeout=120)
         self.assertIn('这时帧都已经取回', p.stdout + p.stderr)
