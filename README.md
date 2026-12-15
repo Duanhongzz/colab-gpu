@@ -52,10 +52,10 @@ python3 $G/colab_gpu.py run --for 8 --name enc --put in.mov \
 
 **规则**：
 
-- 凭据只在环境变量里，绝不打印、写进文件、提交或传到实例上，也不让人把值发进聊天。
+- 凭据只在环境变量里，绝不打印、写进文件或提交，也不让人把值发进聊天。这 4 个值不传到实例上；实例只拿到工具每分钟送去的短期访问令牌（约 1 小时失效），用来自删和读写 Drive 缓存。
 - 默认 `--gpu L4,T4`。不要为渲染或编码选 A100、H100（没有 NVENC 和光追核心）。
 - 一个任务最多花 `COLAB_MAX_CU`（默认 50）个计算单元，工具自己把关：上限以内直接跑，不用问人；不要拆成多次 `run` 绕过上限。
-- 账号里别的会话的任务（工具提醒“不要动它们”）不 `cancel`，也不在上面跑代码。`sweep --everything` 只在人明确要求时用。
+- 账号里别的会话的任务（工具提醒“不要动它们”）不 `cancel`，也不在上面跑代码。`sweep --all-mine`（会删掉别的会话正在跑的任务）和 `sweep --everything`（连人在浏览器里开的实例也删）只在人明确要求时用。
 - 不自己写保活脚本；不用 `ALLOW_CPU=1` 拿 CPU 渲；不在实例上开 SSH、Web 服务、隧道，不挖矿。
 - 回合或会话要结束而任务还在跑：如实告诉人。没有命令跟着时，Colab 约 20 分钟后会收回实例（`reclaim_after`）；按帧段跑的任务之后重跑同一条命令，只渲还缺的帧。
 
@@ -65,11 +65,12 @@ python3 $G/colab_gpu.py run --for 8 --name enc --put in.mov \
 
 | 字段 | 含义 |
 | --- | --- |
-| `state` | `done` 完成；`running` 任务还在实例上跑；`partial` 到了 `--max-minutes`，已渲的帧都已取回；`budget` 预算不够；`failed` 任务自己报错；`timeout` 不分帧段的任务超时；`error` 工具、网络或参数出错；`interrupted-*` 命令被打断 |
+| `state` | `done` 完成；`running` 任务还在实例上跑；`partial` 到了 `--max-minutes`，已渲的帧都已取回；`budget` 预算不够；`failed` 任务自己报错；`timeout` 不分帧段的任务超时；`error` 工具、网络或参数出错（任务自己已经结束的，另有 `job_state`）；`interrupted-*` 命令被打断 |
+| `job_state` | `state` 是 `error` 而任务自己已经结束时，任务的结局（`done`、`failed`…）：任务跑完了，但产物没取全 |
 | `next` | 下一步该跑的命令，原样可跑。没有就是没有下一步 |
 | `hint` | 一句话说明该怎么处理 |
 | `ask_human` | `true` 才需要找人 |
-| `kind` | 出问题时用一个词分类：`credentials`、`unconfirmed`、`budget`、`no_gpu`、`job_failed`、`already_running`、`usage`、`infra` |
+| `kind` | 出问题时用一个词分类：`credentials`、`unconfirmed`、`budget`、`no_gpu`、`job_failed`、`already_running`、`too_big`、`usage`、`infra` |
 | `error`、`log_tail` | 工具的报错；任务失败时 `job.log` 的最后几行 |
 | `job`、`spec`、`out_dir` | 任务名（`wait`、`cancel` 用它）、用的显卡、产物目录 |
 | `outputs`、`outputs_count` | 取回的文件（最多列 10 个）和总数 |
@@ -77,7 +78,7 @@ python3 $G/colab_gpu.py run --for 8 --name enc --put in.mov \
 | `projected` | 按帧段跑时的估算：`seconds_per_frame`、`frames_left`、`minutes`、`cu`、`cu_room`（预算还剩）、`fits`、`frames_that_fit` |
 | `cu` | 这个任务花掉的计算单元（粗估，准确余额只能在 Colab 网页看） |
 | `cleanup` | 每台实例的清理结果，应为 `deleted`；`UNCONFIRMED` 要马上处理 |
-| `reclaim_after`、`kept_until` | 任务还在跑时：Colab 大约几点起会收回没人跟着的实例；实例最晚几点自删。带时区的 ISO 8601 |
+| `reclaim_after` | 实例还留着时：没有命令跟着的话，它大约几点起会没掉（被 Colab 当空闲收回；不带 `--for` 开的任务是心跳断了自删的时间）。带时区的 ISO 8601 |
 
 ### 遇到什么情况，代理怎么做
 
@@ -88,14 +89,16 @@ python3 $G/colab_gpu.py run --for 8 --name enc --put in.mov \
 | `state: running` | 跑 `next`（`wait`），一直跑到不是 `running`。 |
 | `state: partial` | 跑 `next`（同一条命令），接着渲还缺的帧。 |
 | `state: budget`，或报错说预计超预算（`kind: budget`） | 降低设置（采样、分辨率、帧数）换个 `--name` 重来；装不进就只渲一部分（`projected.frames_that_fit` 是预算内还能渲的帧数），在回复里说明剩下的要多少计算单元。 |
+| `state: error` 且有 `job_state` | 任务自己已经结束，但产物没取全。有 `next`（`wait`）就跑，它会再取一次；没有 `next` 就照 `hint` 做，产物要重跑才有。 |
 | `state: failed` 或 `timeout` | 看 `log_tail`（完整日志在 `out_dir/job.log`），改好任务再跑；按帧段跑的已完成帧不重渲。 |
 | `kind: no_gpu` | 工具已经换卡、退避重试过了：过几分钟跑 `next`（同一条命令），或在 `--gpu` 里加上 `T4`。 |
 | `kind: already_running` | 这个任务之前开的实例还在：跑 `next`（`wait`）接上，不要重跑。 |
 | `kind: usage` | 命令写错了：照 `error` 改。 |
 | Blender 退出码 12（“找不到 OptiX/CUDA”“在用 CPU 软渲染”） | 开到了 CPU 规格或驱动有问题：换 `--gpu L4,T4` 重跑，不要加 `ALLOW_CPU=1`。 |
-| 实例被 Colab 收回（“实例已经不在了”） | 按帧段跑的工具自动换一台接着渲；换不动时跑 `next`（同一条命令）。其他任务重跑一次。 |
+| 实例被 Colab 收回（“实例已经不在了”） | 按帧段跑的工具自动换一台接着渲；换不动时跑 `next`（同一条命令）。其他任务重跑一次。`wait` 时才发现实例没了也一样：按帧段跑的 `next` 就是当初的 `run` 命令（只渲还缺的帧），其他任务的 `hint` 里写着当初的命令。 |
+| 带 `--for` 的任务出错，`next` 是 `wait` | 实例还留着：照着接上，不要重跑。同一个错连着 3 次后不再给 `next`：照 `hint` 先 `cancel` 再重跑。 |
 | 凭据被自动纠正的提醒（多了引号、`&scope=…`） | 照常用，回复里顺带提醒人有空去改。 |
-| 产物太大 | 工具自动在实例上合成视频带回；只要部分文件就用 `--get`。 |
+| 产物太大（`kind: too_big`） | 有图片帧时工具自动在实例上合成视频带回。合不了时带 `--for` 的任务实例还留着：照 `hint` 跑 `wait <任务> --get '通配符'` 只取要的，或 `wait <任务> --max-download-mb N` 放宽上限。 |
 
 ## 安装和凭据
 
@@ -150,7 +153,7 @@ python3 $G/colab_gpu.py sweep                # 删掉本工具遗留的过期实
 
 | 参数 | 含义 |
 | --- | --- |
-| `--for 8` | 最多跟 8 分钟就返回（从命令开始算）；任务在实例上接着跑，`next` 是接上它的 `wait`。不写：一直跟到任务结束，要放后台跑，被打断会删实例 |
+| `--for 8` | 最多跟 8 分钟就返回（从命令开始算）；任务在实例上接着跑，`next` 是接上它的 `wait`。不写：一直跟到任务结束，要放后台跑，被打断会删实例。上传不受它限制：走不了 Drive 的大文件预计传不完时，不开实例就报错说明 |
 | `--name` | 任务名，用在产物文件夹名里 |
 | `--gpu L4,T4` | 按顺序试的显卡。显存不够才用 `G4` |
 | `--put 本地[:实例上的路径]` | 上传文件或目录到 `$IN` 下，可多次；超过 5 MB 自动先走 Drive |
@@ -160,9 +163,9 @@ python3 $G/colab_gpu.py sweep                # 删掉本工具遗留的过期实
 | `--get 通配符` | 只取回 `$OUT` 下匹配的文件，可多次 |
 | `--to 目录` | 产物存到哪 |
 | `--frames 1-2400`、`--frame-files 'frames/####.png'` | 按帧段跑；帧文件长什么样（本地已有的帧算完成） |
-| `--max-cu N`、`--fill-budget` | 这个任务的预算（不能超过 `COLAB_MAX_CU`）；预计超预算也照渲，渲到预算用完 |
+| `--max-cu N`、`--fill-budget` | 这个任务的预算（大于 0，不能超过 `COLAB_MAX_CU`）；预计超预算也照渲，渲到预算用完 |
 | `--max-minutes 100` | 任务最长分钟数（最多 690），到点停 |
-| `--drive` | 产物另传一份到 Google Drive「Claude 渲染」文件夹并返回链接 |
+| `--drive` | 产物另传一份到 Google Drive「Claude 渲染」文件夹并返回链接（任务由哪条命令收尾就由哪条传，`wait` 也会） |
 | `--high-mem`、`--segment-minutes 10`、`--keep-minutes 30`、`--grace-minutes 10`、`--max-download-mb 3000`、`--fps 24`、`--drive-put-mb 5`、`--no-drive-cache`、`--wait-gpu 30`、`--parallel`、`--no-sweep`、`--detach` | 见 `run -h` |
 
 产物默认存到 `/mnt/project-files/renders/<时间>-<任务名>/`（Claude 项目线程里有这个共享目录），没有的话存到当前目录下的 `tmp/colab/<时间>-<任务名>/`；用 `--frames` 时目录名不带时间（`renders/<任务名>/`），重跑同一个任务会接着用它。
@@ -200,27 +203,27 @@ python3 $G/colab_gpu.py run --for 8 --name film --put tools/my-film:my-film \
   --get 'frames/*'
 ```
 
-第一次用某个账号或某种卡，可以跑体检：`python3 $G/colab_gpu.py run --for 8 --name probe --script $G/jobs/probe.sh`。它测 NVENC、Cycles 用 OptiX 和用 CPU 各要多久，以及 EEVEE 能不能无头渲染，结果在 `probe.txt`。
+第一次用某个账号或某种卡，可以跑体检：`python3 $G/colab_gpu.py run --for 8 --name probe --script $G/jobs/probe.sh`。它测 NVENC、Cycles 用 OptiX 和用 CPU 各要多久，以及 EEVEE 无头渲染用的是显卡还是 CPU 软渲染，结果在 `probe.txt`。
 
 ### 计算单元上限和估算
 
 Colab 接口不给余额，也不给扣费速率，只能粗估：工具内置每小时 T4 约 1.8、L4 约 4.8、G4 约 8.7、A100 约 11、H100 约 15 计算单元（社区实测往高取整，`COLAB_CU_RATES` 可改）。每个任务的预算是 `--max-cu`，默认等于 `COLAB_MAX_CU`，不能超过它。
 
 - 工具按所选显卡的速率把剩下的预算换成时间上限，到点停下。
-- 按帧段跑时，第一段的帧取回后就按帧文件的时间间隔算出每帧秒数，估算剩下的帧（`SUMMARY` 的 `projected`）。只算渲染本身，不算开机、装 Blender 和编译着色器，所以是剩下至少要花的量，不会误停。它超过剩下的预算就马上停，`state` 是 `budget`；加 `--fill-budget` 则照渲到预算用完。看不到帧文件的时间时，用第二段的实际速度估。
-- 测得的速度记在输出目录的 `.colab-gpu.json` 里，花费也记在那里：重跑算同一份预算，预计超预算时不开实例就拒绝。命令或上传的文件变了，测得的速度作废。
-- `estimate` 是只估不渲的版本：参数跟 `run` 一样，从剩余帧中间试渲 `--sample 3` 帧，报每帧秒数、开机准备时间、预计分钟数和计算单元；装得进时 `next` 就是接下来的 `run` 命令。它要单独开一台实例，所以平时直接 `run` 就行，想先看数字再决定才用它。它不支持 `--for`，要放后台跑。
+- 按帧段跑时，第一段的帧取回后就按帧文件的时间间隔算出每帧秒数，估算剩下的帧（`SUMMARY` 的 `projected`）。有 `--frame-files` 时只看它匹配的文件，一帧另写几个文件（通道、预览）也不会算错。只算渲染本身，不算开机、装 Blender 和编译着色器，所以是剩下至少要花的量，不会误停。它超过剩下的预算就马上停，`state` 是 `budget`；加 `--fill-budget` 则照渲到预算用完。看不到帧文件的时间，或者没写 `--frame-files` 而文件数跟帧数对不上时，用第二段的实际速度估。
+- 测得的速度记在输出目录的 `.colab-gpu.json` 里，花费也记在那里（实例是看着删掉或收回的，算到那一刻；没人跟着时没掉的，算到最后一次看到它之后 30 分钟）：重跑算同一份预算，预计超预算时不开实例就拒绝。命令或上传的文件变了，测得的速度作废。
+- `estimate` 是只估不渲的版本：参数跟 `run` 一样，从剩余帧中间试渲 `--sample 3` 帧，报每帧秒数、开机准备时间、预计分钟数和计算单元；装得进时 `next` 就是接下来的 `run` 命令。它要单独开一台实例，所以平时直接 `run` 就行，想先看数字再决定才用它。它也能带 `--for 8` 在前台跑：没跑完就返回 `running`，照 `next` 跑 `wait`，估算结果由收尾的那条 `wait` 报出。
 
 L4 比 T4 快，每帧花的计算单元也更少（见 [实测](docs/measurements.md)）。`--gpu L4,T4` 拿不到 L4 时会用 T4；预计要跑一个多小时的动画可以先只给 `--gpu L4`，还拿不到再加 T4。
 
 ### 长任务：按帧段跑、`--for`、保活
 
-- **按帧段跑**：实例上的看门程序一段一段跑：第一段 5 帧量出速度，之后每段约 `--segment-minutes 10` 分钟；同一台实例连着跑，段与段之间不等待。每段完成就取回本地并记账；某段报错会重试一次。再跑同一条命令只渲还缺的帧。
-- **`--for` 和 `wait`**：带 `--for` 的 `run` 启动任务后跟着它，到时间就返回 `running`，任务在实例上接着跑，不需要这条命令活着；`next` 里的 `wait` 接上它，看进度、取回产物，任务结束就删实例。`wait` 被打断不会删实例，再 `wait` 一次就行。这台机器（或项目共享的 `renders/` 里）只记着一个在跑的任务时，`wait` 可以不写任务名；它不会去接别的会话的任务。`cancel` 必须写任务名。
+- **按帧段跑**：实例上的看门程序一段一段跑：第一段 5 帧量出速度，之后每段约 `--segment-minutes 10` 分钟；同一台实例连着跑，段与段之间不等待。每段完成就取回本地并记账；还在渲的那一段的帧先不取（文件可能只写了一半）；某段报错会重试一次。再跑同一条命令只渲还缺的帧。
+- **`--for` 和 `wait`**：带 `--for` 的 `run` 启动任务后跟着它，到时间就返回 `running`，任务在实例上接着跑，不需要这条命令活着；`next` 里的 `wait` 接上它，看进度、取回产物，任务结束就删实例。`wait` 被打断不会删实例，再 `wait` 一次就行。这台机器只记着一个在跑的任务时，`wait` 可以不写任务名；项目共享的 `renders/` 里别的线程开的任务，要写出任务名才接；别的会话的任务它不会去接。`wait` 也认 `--get` 和 `--max-download-mb`（只对这一次取回生效）。`wait --for` 看一眼不带 `--for` 开的任务不会删它的实例，但那种任务靠心跳活着，要接连跑 `next`。`cancel` 必须写任务名；实例已经不在了也算成功。
 - **不让 Colab 当成空闲收回**：Colab 会收回约 25 分钟里没有经 Colab 跑过代码的实例，不管显卡忙不忙。文件上传下载不算，实例自己在内核里跑代码也不算，经 Colab MCP 跑的代码才算。所以 `run`、`wait`、`estimate` 跟着任务时，每 4 分钟经 MCP 在**这个任务自己的实例**上跑一次 `pass`，取回大文件期间也不停；不会碰账号里别的实例。**不要自己另写保活脚本。** 代价是：没有命令跟着时没人能保活，约 20 分钟后实例就被收回（`SUMMARY` 的 `reclaim_after`）。所以一个回合里要接连跑 `next`；会话结束后被收回的，按帧段跑的任务重跑同一条命令接着渲，其他任务重跑。
 - **任务结束没人取**：产物在实例上留 `--keep-minutes 30` 分钟，没人来就自删。
-- **出错先抢救**：不带 `--for` 的任务在调度出错（实例无响应、网络断太久）时，先让任务停下，用约 90 秒把 `$OUT` 里已渲好的帧取回，再删实例；最后一帧可能没写完，丢掉重渲。带 `--for` 的任务出错时实例不删、任务接着跑，`next` 是 `wait`：照着接上，不要重跑，否则会多开一台。
-- **被收回自动换一台**：Colab 中途收回实例时，按帧段跑的任务会自动换一台接着渲剩下的（最多两次）。
+- **出错先抢救**：不带 `--for` 的任务在调度出错（实例无响应、网络断太久）时，先让任务停下，用约 90 秒把 `$OUT` 里已渲好的帧取回，再删实例；最后一帧可能没写完，丢掉重渲。带 `--for` 的任务出错时实例不删、任务接着跑，`next` 是 `wait`：照着接上，不要重跑，否则会多开一台；同一个错连着 3 次就不再给 `next`，`hint` 会说先 `cancel` 再重跑。任务已经结束但产物没取全时 `state` 是 `error`（不是 `done`），`job_state` 是任务的结局。
+- **被收回自动换一台**：Colab 中途收回实例时，按帧段跑的任务会自动换一台接着渲剩下的（最多两次）；那时帧都已经取回就直接算完成。
 - **产物太大**：超过 `--max-download-mb` 时，把最多的一组图片帧在实例上合成 H.264 视频（能用 NVENC 就用）带回，帧留在实例上；按帧段跑的任务不受影响（帧随段取回）。
 - **不带 `--for` 的老用法**：`run` 一直跟到任务结束（要用后台命令跑，Claude 云端的后台命令最长 2 小时、回合结束会被停）；`--max-minutes` 加开机和上传超过 110 分钟时自动改成跟 100 分钟就返回。`run --detach` 启动后马上返回。
 
@@ -240,7 +243,7 @@ L4 比 T4 快，每帧花的计算单元也更少（见 [实测](docs/measuremen
 1. 不带 `--for` 的任务，正常结束、任务报错、超时、调度脚本自己出错或收到 SIGTERM / SIGINT / SIGHUP：调度脚本在 `finally` 里删实例，并查到 404 才算删掉。
 2. 带 `--for`（或 `--detach`）的任务：任务结束、产物取回后由 `run` 或 `wait` 删实例；命令被打断或出错时不删，任务接着跑，由下面 3、4 兜底。
 3. 没人管时实例自己删：不带 `--for` 时看门程序 10 分钟（`--grace-minutes`）收不到心跳，就杀掉任务、删掉自己；带 `--for` 时任务结束后 `--keep-minutes` 分钟没人来取，也删掉自己（在那之前 Colab 多半已经把它当空闲收回了）。自删先走实例本机的运行时管理服务（不要令牌，3 秒内实例就从接口消失），不行再用调度脚本每分钟送来的短期访问令牌调接口删；一直重试，不会中途放弃。看门程序自己崩了也不会就此不管：任务接着跑到硬截止时间，然后停掉任务、删掉实例。
-4. 无论如何：实例 id 里写着截止时间（`claude-d<分钟>-xxxxxx`），超过就由看门程序自删；下次任何 `run` 或 `sweep` 也会删掉过期的（`SUMMARY` 的 `swept` 列出清理了哪些）。不碰人自己在浏览器里开的实例（除非 `sweep --everything`），也不碰本工具开的、还没过期的别的任务。
+4. 无论如何：实例 id 里写着截止时间（`claude-d<分钟>-xxxxxx`），超过就由看门程序自删；下次任何 `run` 或 `sweep` 也会删掉过期的（`SUMMARY` 的 `swept` 列出清理了哪些）。不碰人自己在浏览器里开的实例（除非 `sweep --everything`），也不碰本工具开的、还没过期的别的任务（除非 `sweep --all-mine`）。
 5. 计算单元上限：每个任务的预算换成时间上限，到点停；按帧段跑时预计超预算就提前停。
 
 ### 坑
@@ -253,7 +256,7 @@ L4 比 T4 快，每帧花的计算单元也更少（见 [实测](docs/measuremen
 
 ## 实测
 
-真机上量到的速度、用量和各种细节在 [docs/measurements.md](docs/measurements.md)。几个常用的数：L4 申请到就绪 5–38 秒；有缓存时装好 Blender 约 41 秒；1080p、16 采样的 EEVEE 在 L4 上每帧约 3.7 秒、T4 约 13 秒；往实例的每个请求约 1 秒开销。
+真机上量到的速度、用量和各种细节在 [docs/measurements.md](docs/measurements.md)。几个常用的数：L4 申请到就绪 5–38 秒（12 核、52 GB 内存；T4 只有 2 核、12 GB）；有缓存时装好 Blender 约 41 秒；1080p、16 采样的 EEVEE 在 L4 上每帧约 3.7 秒、T4 约 13 秒；往实例的每个请求约 1 秒开销。
 
 ## 开发和测试
 
@@ -271,6 +274,7 @@ python3 -m unittest discover -s tests -v    # 同一套测试逐个跑，约 7 �
 | `tests/test_unattended.py` | 没人看着也能跑完：预算、帧段、重跑只渲缺的帧、`--detach` 和 `wait`、被收回后换一台、`estimate` |
 | `tests/test_agent_speed.py` | 代理的开销：开任务的请求数、任务结束多久被发现、`--for` 和 `next`、`run` 自带的估算、`SUMMARY` 的长短 |
 | `tests/test_review_fixes.py` | 2026-12-13 代码审查 18 条问题的回归测试 |
+| `tests/test_review_1215.py` | 2026-12-15 代码审查 20 条问题的回归测试 |
 | `tests/test_keepalive.py` | 保活：模拟的 Colab 会收回没经 MCP 跑过代码的实例 |
 | `tests/test_report_fixes.py` | EEVEE 使用报告的修复：打包取回、EGL、着色器缓存 |
 | `tests/test_setup.py` | `doctor --setup` 能查出的每一步问题，且不打印凭据 |

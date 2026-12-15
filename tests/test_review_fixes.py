@@ -310,7 +310,7 @@ class AgentExperience(Unattended):
 
     def test_13_ls_json_and_times_with_a_zone(self):
         p, s = self.run_driver(self.run_args(self.job('sleep 20\n'), '--detach'))
-        self.assertIsNotNone(datetime.fromisoformat(s['kept_until']).tzinfo, s['kept_until'])
+        self.assertIsNotNone(datetime.fromisoformat(s['reclaim_after']).tzinfo, s['reclaim_after'])
         other = f'claude-d{int(time.time() / 60) + 60}-0ther0'
         self.state.runtimes['runtimes/' + other] = {'name': 'runtimes/' + other, 'runtimeSpec': {}}
         p = subprocess.run([sys.executable, str(DRIVER), 'ls', '--json'], env=self.env, capture_output=True,
