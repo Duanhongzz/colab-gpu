@@ -53,6 +53,7 @@ class State:
         self.slow_files = 0.0       # seconds each download of a file under out/ takes, like a slow link
         self.refuse_delete = set()  # runtime names the API refuses to delete (403)
         self.mcp_fail = 0           # answer the next N execute_code calls with a 503 page, like a proxy hiccup
+        self.mcp_quota = 0          # refuse the next N execute_code calls as over Colab's per-minute quota
         # Colab gives back a runtime in which no code ran through Colab for a while (about 25 minutes,
         # measured 2026-12-13), however busy its GPU is; code the runtime runs in its own kernel does
         # not count. None: never.
@@ -314,6 +315,13 @@ def make_handler(state, base):
                 state.mcp_fail -= fail
             if fail:
                 return self.send(503, raw=b'<html>Service Unavailable</html>', ctype='text/html')
+            with state.lock:
+                over = params['name'] == 'execute_code' and state.mcp_quota > 0
+                state.mcp_quota -= over
+            if over:  # as Colab answered on 2026-12-15: a tool result that is an error, nothing ran
+                return self.send(200, {'jsonrpc': '2.0', 'id': msg['id'], 'result': {'isError': True, 'content': [{
+                    'type': 'text', 'text': "Quota exceeded for quota metric 'Execute Code requests' and limit "
+                    "'Execute Code requests per minute per user' of service 'colaboratory.googleapis.com'."}]}})
             if params['name'] != 'execute_code':
                 return self.send(200, {'jsonrpc': '2.0', 'id': msg['id'], 'result': {
                     'content': [{'type': 'text', 'text': '{}'}], 'isError': False}})

@@ -52,6 +52,24 @@ class StartingAJob(Unattended):
         self.assertFalse((job / 'job.tar').exists(), 'the bundle is removed once unpacked')
         self.assert_no_live_runtimes()
 
+    def test_colabs_code_quota_is_waited_out(self):
+        # Colab refuses code executions past a few a minute, for the whole account: the launch waits and
+        # goes again instead of failing the job (or falling back to 50 single uploads).
+        self.state.mcp_quota = 2
+        self.env['COLAB_GPU_MCP_QUOTA_WAIT'] = '0.3'
+        p, s = self.run_driver(self.args())
+        self.assertEqual((p.returncode, s['state']), (0, 'done'), p.stdout + p.stderr)
+        self.assertEqual(p.stdout.count('限制了每分钟执行代码的次数'), 2, p.stdout)
+        self.assertNotIn('逐个文件上传', p.stdout)
+        self.assert_no_live_runtimes()
+
+    def test_the_launch_counts_as_the_first_keep_alive(self):
+        # The launch is code run through Colab: no `pass` right after it (2 s, and one of the few
+        # executions a minute).
+        p, s = self.run_driver(self.args())
+        self.assertEqual((p.returncode, s['state']), (0, 'done'), p.stdout + p.stderr)
+        self.assertEqual(list(self.state.kernel_runs.values()), [1])
+
     def test_bundle_that_does_not_launch_falls_back_to_single_files(self):
         self.state.mcp_fail = 3  # all three launches of the bundle fail
         p, s = self.run_driver(self.args())

@@ -19,31 +19,52 @@ drive_cache_put() {
 # Prints the path of a checksum-verified Blender, from the Drive cache or else blender.org, once per
 # runtime. Returns 1 on any download, checksum or unpacking failure, so call it as
 # BIN=$(blender_bin) || exit 1.
+#
+# Unpacking blender.org's .tar.xz is most of a runtime's start-up: 31 s of the 43 s on a T4's two cores
+# (measured 2026-12-15). So the first runtime also stores the unpacked folder as a .tar.zst, which the
+# next one streams from Drive straight into tar in 6-8 s. That copy is named after the sha256 that
+# blender.org publishes for the release, which is still fetched every time; its own bytes are checked
+# against the checksum Drive keeps for it. BLENDER_FAST_CACHE=0 goes back to the .tar.xz every time.
 blender_bin() {
   local version="${BLENDER_VERSION:-5.1.2}" cache="${BLENDER_CACHE:-/content/blender}"
-  local series="${version%.*}" tarball="blender-$version-linux-x64.tar.xz"
-  local bin="$cache/blender-$version-linux-x64/blender"
-  local base="https://download.blender.org/release/Blender$series" sha from=drive
+  local series="${version%.*}" dir="blender-$version-linux-x64"
+  local tarball="$dir.tar.xz" bin="$cache/$dir/blender"
+  local base="https://download.blender.org/release/Blender$series" sha fast from=drive optix='' optix_log
+  mkdir -p "$cache"
+  if [ ! -s /usr/share/nvidia/nvoptix.bin ]; then
+    # Its own download (61 MB from Drive, or 400 MB from nvidia.com), alongside Blender's.
+    optix_log=$(mktemp)
+    optix_denoiser_weights >"$optix_log" 2>&1 &
+    optix=$!
+  fi
   if [ ! -x "$bin" ]; then
-    mkdir -p "$cache"
     # Called as BIN=$(blender_bin), where bash drops set -e: every step checks itself. The published
     # checksum decides, whichever copy we use.
     sha=$(curl -fsSL --retry 3 "$base/blender-$version.sha256" | awk -v t="$tarball" '$2 == t || $2 == "*" t {print $1}')
     [ ${#sha} = 64 ] || { echo "== 拿不到 Blender $version 的 sha256，不敢用" >&2; return 1; }
-    if ! drive_cache_get "$tarball" "$cache/$tarball" "$sha" >&2; then
-      from=web
-      echo "== 下载 Blender $version" >&2
-      curl -fsSL --retry 3 -o "$cache/$tarball" "$base/$tarball" ||
-        { echo "== 下载 Blender $version 失败" >&2; rm -f "$cache/$tarball"; return 1; }
-    fi
-    echo "$sha  $cache/$tarball" | sha256sum -c - >&2 ||
-      { echo "== Blender $version 的 sha256 校验没通过，删掉下载的文件" >&2; rm -f "$cache/$tarball"; return 1; }
-    tar -xf "$cache/$tarball" -C "$cache" ||
-      { echo "== 解压 Blender $version 失败" >&2; rm -rf "$cache/$tarball" "$cache/blender-$version-linux-x64"; return 1; }
-    if [ "$from" = web ]; then
-      drive_cache_put "$tarball" "$cache/$tarball"
+    fast="$dir-${sha:0:16}.tar.zst"
+    [ "${BLENDER_FAST_CACHE:-1}" = 1 ] && drive_cache_on || fast=''
+    if [ -n "$fast" ] && python3 "$LIB/drive.py" unpack "$fast" "$cache" >&2 && [ -x "$bin" ]; then
+      fast=''  # in place, nothing to store
     else
-      rm -f "$cache/$tarball"
+      if ! drive_cache_get "$tarball" "$cache/$tarball" "$sha" >&2; then
+        from=web
+        echo "== 下载 Blender $version" >&2
+        curl -fsSL --retry 3 -o "$cache/$tarball" "$base/$tarball" ||
+          { echo "== 下载 Blender $version 失败" >&2; rm -f "$cache/$tarball"; return 1; }
+      fi
+      echo "$sha  $cache/$tarball" | sha256sum -c - >&2 ||
+        { echo "== Blender $version 的 sha256 校验没通过，删掉下载的文件" >&2; rm -f "$cache/$tarball"; return 1; }
+      tar -xf "$cache/$tarball" -C "$cache" ||
+        { echo "== 解压 Blender $version 失败" >&2; rm -rf "$cache/$tarball" "${cache:?}/$dir"; return 1; }
+      if [ -n "$fast" ] && python3 "$LIB/drive.py" pack "$cache" "$dir" "$cache/$fast" >&2; then
+        drive_cache_put "$fast" "$cache/$fast"  # the next runtime unpacks this one, not the .tar.xz
+        rm -f "$cache/$tarball"
+      elif [ "$from" = web ]; then
+        drive_cache_put "$tarball" "$cache/$tarball"
+      else
+        rm -f "$cache/$tarball"
+      fi
     fi
   fi
   local missing
@@ -53,7 +74,12 @@ blender_bin() {
     { apt-get -qq update && apt-get -qq install -y libxi6 libxkbcommon0 libsm6 libxrender1 libxxf86vm1 \
         libxfixes3 libgl1 libegl1; } >&2
   fi
-  optix_denoiser_weights >&2 || echo "== 警告：没装上 OptiX 降噪权重，场景里用 OptiX 降噪会报错，可改用 OpenImageDenoise" >&2
+  if [ -n "$optix" ]; then
+    wait "$optix" || optix=failed
+    cat "$optix_log" >&2
+    rm -f "$optix_log"
+    [ "$optix" != failed ] || echo "== 警告：没装上 OptiX 降噪权重，场景里用 OptiX 降噪会报错，可改用 OpenImageDenoise" >&2
+  fi
   nvidia_egl >&2 || true
   echo "$bin"
 }
@@ -198,28 +224,37 @@ shader_cache_save() {
 # unless ALLOW_CPU=1: a CPU render on a GPU runtime only burns compute units. Handlers keep every scene on the GPU, including scenes a script builds later, --factory-startup
 # scenes and .blend files loaded after it. Frames already in the output folder are skipped (the segment
 # is being retried), unless BLENDER_OVERWRITE=1.
+# Two settings that cut the time per frame, for every scene the same way:
+#   PERSISTENT_DATA=1  keep geometry and textures loaded between frames (same picture, more GPU memory)
+#   PREVIEW=1          half resolution, a quarter of the samples, denoised, and PERSISTENT_DATA
 gpu_setup_py() {
   local path="$JOB/gpu_setup.py"
   cat > "$path" <<'PY'
 import os, sys
 import bpy
 
-prefs = bpy.context.preferences.addons['cycles'].preferences
-kind = None
-for candidate in ('OPTIX', 'CUDA'):
-    try:
-        prefs.compute_device_type = candidate
-    except TypeError:
-        continue
-    prefs.get_devices()
-    found = [d.name for d in prefs.devices if d.type == candidate]
-    if found:
-        for d in prefs.devices:
-            d.use = d.type == candidate
-        kind = candidate
-        print('GPU_SETUP', kind, found, flush=True)
-        break
-if kind is None:
+
+def claude_devices():
+    """Turn on OptiX (else CUDA) in Cycles' preferences. Returns the kind and the device names."""
+    prefs = bpy.context.preferences.addons['cycles'].preferences
+    for candidate in ('OPTIX', 'CUDA'):
+        try:
+            prefs.compute_device_type = candidate
+        except TypeError:
+            continue
+        prefs.get_devices()
+        found = [d.name for d in prefs.devices if d.type == candidate]
+        if found:
+            for d in prefs.devices:
+                d.use = d.type == candidate
+            return candidate, found
+    return None, []
+
+
+kind, found = claude_devices()
+if kind:
+    print('GPU_SETUP', kind, found, flush=True)
+else:
     print('GPU_SETUP none', flush=True)
     if os.environ.get('ALLOW_CPU') != '1':
         print('== 错误：Blender 找不到 OptiX/CUDA 设备，不拿 CPU 渲染冒充。'
@@ -227,13 +262,62 @@ if kind is None:
         os._exit(12)
 
 
+PREVIEW = os.environ.get('PREVIEW', '0') not in ('', '0')
+KEEP_DATA = PREVIEW or os.environ.get('PERSISTENT_DATA') == '1'
+
+
+def claude_preview(scene):
+    """PREVIEW=1, a look at the animation for a fraction of the cost: half the resolution (a quarter of
+    the pixels), a quarter of the samples, and for Cycles a denoiser to make up for them. What it set is
+    remembered on the scene, so a value the job's own script sets later is scaled once and not again."""
+    def scale(owner, attr, factor, least):
+        mine = scene.get('claude_preview_' + attr)
+        now = getattr(owner, attr)
+        if mine is None or now != mine:
+            setattr(owner, attr, max(least, int(now * factor)))
+            scene['claude_preview_' + attr] = getattr(owner, attr)
+            return True
+        return False
+
+    changed = scale(scene.render, 'resolution_percentage', 0.5, 1)
+    if scene.render.engine == 'CYCLES':
+        changed |= scale(scene.cycles, 'samples', 0.25, 8)
+        if not scene.cycles.use_denoising:
+            scene.cycles.use_denoising = True
+            try:
+                scene.cycles.denoiser = 'OPENIMAGEDENOISE'
+                scene.cycles.denoising_use_gpu = bool(kind)
+            except (TypeError, AttributeError):  # a build without it, or without its GPU path
+                pass
+    elif hasattr(scene, 'eevee') and hasattr(scene.eevee, 'taa_render_samples'):
+        changed |= scale(scene.eevee, 'taa_render_samples', 0.25, 4)
+    if changed:
+        print(f'PREVIEW {scene.name} {scene.render.resolution_percentage}% of '
+              f'{scene.render.resolution_x}x{scene.render.resolution_y}', flush=True)
+
+
 @bpy.app.handlers.persistent
 def claude_gpu_everywhere(*_args):
+    if kind:
+        # bpy.ops.wm.read_factory_settings() in the job's own script resets the preferences too, and
+        # Cycles then renders on the CPU while every scene still says GPU (seen 2026-12-15: 8 frames
+        # that take 100 s did not finish in 10 minutes). Turn the devices back on.
+        try:
+            prefs = bpy.context.preferences.addons['cycles'].preferences
+            if prefs.compute_device_type != kind or not any(d.use for d in prefs.devices if d.type == kind):
+                print('GPU_SETUP again', *claude_devices(), flush=True)
+        except (KeyError, AttributeError):
+            pass
     for scene in bpy.data.scenes:
         if kind:
             scene.cycles.device = 'GPU'
         if os.environ.get('BLENDER_OVERWRITE') != '1':
             scene.render.use_overwrite = False
+        if KEEP_DATA:
+            # Geometry and textures stay loaded between frames instead of being rebuilt for each one.
+            scene.render.use_persistent_data = True
+        if PREVIEW:
+            claude_preview(scene)
 
 
 @bpy.app.handlers.persistent

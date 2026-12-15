@@ -8,6 +8,7 @@
 - 目标是不打扰人：只有 `ask_human` 为 `true` 才找人，就两种情况。凭据缺失或失效（`kind: credentials`）：跑 `next`（`doctor --setup`），请人按它指出的 SETUP.md 那一步去云端环境里改，然后停下，不要拿 CPU 结果冒充。`cleanup` 里出现 `UNCONFIRMED`（`kind: unconfirmed`）：马上跑 `next`（`cancel <任务>` 再 `ls`）确认，并告诉人。
 - 凭据只从 4 个环境变量读（`COLAB_CLIENT_ID`、`COLAB_CLIENT_SECRET`、`COLAB_REFRESH_TOKEN`、`COLAB_QUOTA_PROJECT`）。绝不打印、回显、写进文件或提交；不要让人把这些值发进聊天。这 4 个值不传到 Colab 实例上，实例只拿到工具送去的短期访问令牌（约 1 小时失效）。
 - 计算单元上限是环境变量 `COLAB_MAX_CU`（默认 50），工具自己执行：上限以内直接跑，不用问。动画用 `--frames` 和 `{START}` `{END}` 按帧段跑，第一段量完速度工具会自动估算，预计超预算就停下（`state: budget`）：降低设置（采样、分辨率、帧数）或只渲一部分并说明剩下的要多少，不要拆成多次 run 绕过上限。
+- 渲染设置还没定的时候先看预览：加 `--env PREVIEW=1`（半分辨率、四分之一采样、降噪，每帧快约 9 倍，帧存到 `<任务名>-preview`），满意了再去掉它正式渲。正式渲动画可加 `--env PERSISTENT_DATA=1`（画面不变，省两成多；爆显存就去掉）。
 - 实例开着就扣计算单元：一次任务开一台，用完必删。没有 `run` 或 `wait` 跟着时，Colab 约 20 分钟后会把实例当空闲收回（`SUMMARY` 的 `reclaim_after`），所以一个回合里要接连跑 `next`；会话要结束时如实告诉人，按帧段跑的任务之后重跑同一条命令只渲还缺的帧。
 - 渲染和编码默认 `--gpu L4,T4`；不要为渲染选 A100、H100（没有 NVENC 和光追核心）。Blender 任务找不到 GPU 会以退出码 12 停下，换卡重跑，不要用 `ALLOW_CPU=1` 拿 CPU 渲。
 - 账号里别的会话开的任务（工具提醒“不要动它们”）不要 `cancel`，也不要在上面跑任何代码。

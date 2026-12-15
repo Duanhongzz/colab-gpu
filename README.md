@@ -35,6 +35,8 @@ python3 $G/colab_gpu.py run --for 8 --name scene --put scene.blend --frames 1-24
 
 第一段（5 帧）量完速度就自动估算整个任务；预计超过预算会马上停下（`state: budget`），不会把预算烧在渲不完的设置上。每段渲完就取回，中途断了重跑同一条命令只渲还缺的帧。帧都回来后在本地合成视频：`ffmpeg -framerate 24 -i frames/%04d.png -c:v libx264 -crf 18 -pix_fmt yuv420p out.mp4`。
 
+**先预览，满意了再正式渲**：上面的命令加 `--env PREVIEW=1`，就是半分辨率、四分之一采样、Cycles 自动开降噪，帧存到 `renders/<任务名>-preview/`，不会跟正式的帧混。实测每帧快约 9 倍（T4：15.4 秒降到 1.7 秒），计算单元也省这么多。只想看动作，用下面“一次渲完”的写法再加 `-j 4`（每 4 帧渲一帧）。正式渲动画可以加 `--env PERSISTENT_DATA=1`：帧与帧之间不重建场景，画面不变，实测省两成多（更占显存，爆显存就去掉）。
+
 **一次渲完，在实例上合成视频，只取视频**：
 
 ```bash
@@ -147,7 +149,7 @@ python3 $G/colab_gpu.py sweep                # 删掉本工具遗留的过期实
 
 每个命令加 `-h` 看全部参数。
 
-`run` 做的事：清理过期遗留实例 → 超过 5 MB 的 `--put` 先传到 Google Drive（这时还没开实例，不扣单元）→ 按 `--gpu` 顺序申请（拿不到就换下一个；都拿不到就退避重试，最多 `--wait-gpu 30` 分钟，且不超过 `--for`）→ 把其余要上传的文件打成一个包传到实例，在实例上解开并启动任务（先从 Drive 把大文件拉进 `$IN`）→ 看进度（刚开始每 2 秒一次，渐渐放慢到 15 秒）、每分钟发一次心跳、每 4 分钟经 MCP 在实例上跑一次 `pass`（免得 Colab 当实例空闲收回）→ 取回 `$OUT` 下的文件（一次要取 8 个以上时，先在实例上打成一个 tar）→ 销毁实例并确认已删 → 删掉 Drive 上的临时文件。
+`run` 做的事：清理过期遗留实例 → 超过 5 MB 的 `--put` 先传到 Google Drive（这时还没开实例，不扣单元）→ 按 `--gpu` 顺序申请（拿不到就换下一个；都拿不到就退避重试，最多 `--wait-gpu 30` 分钟，且不超过 `--for`）→ 把其余要上传的文件打成一个包传到实例，在实例上解开并启动任务（先从 Drive 把大文件拉进 `$IN`）→ 看进度（刚开始每 2 秒一次，渐渐放慢到 5 秒）、每分钟发一次心跳、每 4 分钟经 MCP 在实例上跑一次 `pass`（免得 Colab 当实例空闲收回）→ 取回 `$OUT` 下的文件（8 个同时取；一次要取 64 个以上时，先在实例上打成一个 tar）→ 销毁实例并确认已删 → 删掉 Drive 上的临时文件。
 
 ### `run` 常用参数
 
@@ -179,7 +181,10 @@ python3 $G/colab_gpu.py sweep                # 删掉本工具遗留的过期实
 - 它总是先跑一个 GPU 设置脚本：打开 OptiX，没有就 CUDA，并让之后新建或载入的每个场景都用 GPU 渲（`--factory-startup`、脚本建的场景也算），日志里有 `GPU_RENDER 场景 CYCLES GPU OPTIX`。
 - EEVEE 和 Workbench 走 OpenGL。Colab 的镜像只给 EGL 登记了 Mesa，无头 Blender 会落到 CPU 软渲染（llvmpipe，1080p 一帧要 2–4 分钟），所以 `blender_bin` 会写一个 `/usr/share/glvnd/egl_vendor.d/10_nvidia.json` 指向驱动的 `libEGL_nvidia.so.0`，日志里看到 `GPU_RENDERER NVIDIA Corporation | NVIDIA L4/PCIe/SSE2` 就对了。
 - 找不到 GPU（没有 OptiX/CUDA，或 EEVEE 渲完第一帧发现还在 llvmpipe 上）时 Blender 以退出码 12 停下，不会悄悄用 CPU 渲。确实要用 CPU，加 `--env ALLOW_CPU=1`。
+- 任务自己的脚本调用 `bpy.ops.wm.read_factory_settings()` 会把 Cycles 的设备设置一起清掉，场景还写着 GPU，实际却在 CPU 上渲。GPU 设置脚本会在载入后和每次渲染前把设备重新打开（日志里有 `GPU_SETUP again`）。
 - `$OUT` 里已有的帧不重渲（同一段重试时有用），要覆盖加 `--env BLENDER_OVERWRITE=1`。
+- `--env PREVIEW=1`：预览档。每个场景的分辨率百分比减半、采样降到四分之一（Cycles 最少 8、EEVEE 最少 4），Cycles 没开降噪的自动开，并带上 `PERSISTENT_DATA`。任务脚本之后自己设的采样和分辨率，在下一次渲染前同样按比例缩一次。按帧段跑时帧存到 `<任务名>-preview`；预览帧和正式帧不能进同一个目录，工具会拒绝。
+- `--env PERSISTENT_DATA=1`：Blender 的“保留渲染数据”，帧与帧之间不重建几何和贴图，画面不变。
 - `--env 'ENCODE=<$OUT 下的图片规则>:<帧率>:<文件名.mp4>'`：渲完在实例上合成视频（按帧段跑时不合成，帧都取回后在本地合）。
 - Blender 取官方版本并校验 sha256，默认 5.1.2，`--env BLENDER_VERSION=…` 可改。
 
@@ -232,7 +237,7 @@ L4 比 T4 快，每帧花的计算单元也更少（见 [实测](docs/measuremen
 直接往实例传文件很慢（实测约 0.2 MB/秒），往 Google Drive 传很快（实测约 16 MB/秒），实例从 Drive 拉也很快。所以只要令牌有 `drive.file` 授权、项目启用了 Drive API，就自动这样做，不用加参数：
 
 - **大文件绕道 Drive**：`--put` 的一项（文件，或整个目录的总大小）超过 5 MB，就在开实例之前用断点续传传到 Drive 的 `colab-gpu/tmp/` 下（目录先打成一个 tar），核对 Drive 算出的 sha256。实例开好后，任务开始前从 Drive 拉进 `$IN`（用心跳送来的短期访问令牌），再核对一遍大小和 sha256，所以 `$IN` 里看到的跟直传一样。任务结束（不论成败）就删掉这批临时文件；调度脚本被强杀留下的，下次 `run` 或 `sweep` 按名字里的截止时间清掉。拉取失败时任务以退出码 97 结束，`job.log` 里有原因，可以加 `--drive-put-mb 0` 改走直传重跑。
-- **冷启动缓存**：`blender_bin` 先找 Drive `colab-gpu/cache/` 里的 Blender 压缩包，照样按 blender.org 公布的 sha256 校验，对不上的不用；OptiX 降噪要的 `nvoptix.bin` 先找按驱动版本命名的缓存，省掉约 400 MB 的驱动下载；`cjk_fonts` 先找缓存里的字体包。缓存里没有就照旧从公开地址下载或 `apt-get`，再由实例在后台存一份进 Drive，所以第一次跑和原来一样，之后的开机都快。缓存大约占 600 MB Drive 空间，换 Blender 版本或驱动版本会多存一份。要清就直接在 Drive 里删 `colab-gpu/cache/` 下的文件，下次会自动重建。
+- **冷启动缓存**：解 blender.org 的 `.tar.xz` 是开机准备里最慢的一步（T4 上 43 秒里占 31 秒）。所以第一台实例按 blender.org 公布的 sha256 校验、解开之后，会把解好的目录压成 `.tar.zst` 存进 Drive `colab-gpu/cache/`；之后的实例边下边解，T4 上 12–16 秒。这份快装包的名字里带着 blender.org 那个 sha256 的前 16 位（每次开机仍然先向 blender.org 取这个值），内容按 Drive 记录的 sha256 校验；它不再对着 blender.org 的校验值逐字节核对，信任的是你自己 Drive 里本工具存的文件，不放心就加 `--env BLENDER_FAST_CACHE=0` 回到每次解 `.tar.xz`。实例上没有 `zstandard` 模块时也走老路：先找缓存里的 `.tar.xz`，照样按 blender.org 的 sha256 校验，对不上的不用；OptiX 降噪要的 `nvoptix.bin` 先找按驱动版本命名的缓存，省掉约 400 MB 的驱动下载；`cjk_fonts` 先找缓存里的字体包。缓存里没有就照旧从公开地址下载或 `apt-get`，再由实例在后台存一份进 Drive，所以第一次跑和原来一样，之后的开机都快。缓存大约占 600 MB Drive 空间（以前版本存的 `.tar.xz` 不再用到，可以删掉，省 400 MB），换 Blender 版本或驱动版本会多存一份。要清就直接在 Drive 里删 `colab-gpu/cache/` 下的文件，下次会自动重建。
 - **着色器缓存**：EEVEE 第一次用一个材质时要经显卡驱动编译着色器，完整场景在 L4 上约 7 分钟、T4 上约 13 分钟。驱动会把编译好的着色器存在磁盘上，`jobs/blender.sh` 在 Blender 启动前从 Drive 取回上次存的那份（按显卡型号、驱动版本、Blender 版本分开），渲完后如果多了 1 MB 以上就存回去（超过 2 GB 不存）。`--env NV_SHADER_CACHE=0` 关掉。
 - **Drive 不可用就退回老路**：没授权 `drive.file`、没启用 Drive API、Drive 出错，都会在日志里提醒一句，然后大文件直传实例（按 8 MB 一块分段发，任何一块出错就整个文件重传，最多 4 次，传完核对大小），实例照旧从公开地址下载。任务照常跑完，不用来问人。
 
@@ -256,7 +261,7 @@ L4 比 T4 快，每帧花的计算单元也更少（见 [实测](docs/measuremen
 
 ## 实测
 
-真机上量到的速度、用量和各种细节在 [docs/measurements.md](docs/measurements.md)。几个常用的数：L4 申请到就绪 5–38 秒（12 核、52 GB 内存；T4 只有 2 核、12 GB）；有缓存时装好 Blender 约 41 秒；1080p、16 采样的 EEVEE 在 L4 上每帧约 3.7 秒、T4 约 13 秒；往实例的每个请求约 1 秒开销。
+真机上量到的速度、用量和各种细节在 [docs/measurements.md](docs/measurements.md)。几个常用的数：L4 申请到就绪 5–38 秒（12 核、52 GB 内存；T4 只有 2 核、12 GB）；有缓存时装好 Blender 约 15 秒（T4；没有快装包时约 41 秒）；1080p、16 采样的 EEVEE 在 L4 上每帧约 3.7 秒、T4 约 13 秒；往实例的每个请求 0.1–1 秒开销（各天不一样）。
 
 ## 开发和测试
 
@@ -278,7 +283,8 @@ python3 -m unittest discover -s tests -v    # 同一套测试逐个跑，约 7 �
 | `tests/test_keepalive.py` | 保活：模拟的 Colab 会收回没经 MCP 跑过代码的实例 |
 | `tests/test_report_fixes.py` | EEVEE 使用报告的修复：打包取回、EGL、着色器缓存 |
 | `tests/test_setup.py` | `doctor --setup` 能查出的每一步问题，且不打印凭据 |
-| `tests/test_lib_sh.py` | `jobs/lib.sh`：Blender 校验、Drive 缓存、没有 GPU 时以退出码 12 停下 |
+| `tests/test_lib_sh.py` | `jobs/lib.sh`：Blender 校验、Drive 缓存和快装包、预览档、没有 GPU 时以退出码 12 停下 |
+| `tests/test_preview.py` | 预览帧和正式帧各存各的目录，互不冒充 |
 
 ## 许可
 

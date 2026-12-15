@@ -9,16 +9,25 @@ heartbeat. With the drive.file scope that token sees only the files this tool ma
     python3 $LIB/drive.py put NAME SRC [--remove] [--replace]
                                                  # add SRC to the cache as NAME (skipped if there);
                                                  # --replace: then delete older copies named NAME
+    python3 $LIB/drive.py pack DIR ENTRY OUT     # DIR/ENTRY as a .tar.zst in OUT (no Drive involved)
+    python3 $LIB/drive.py unpack NAME DIR        # stream the .tar.zst NAME from the cache into DIR
+
+pack and unpack need the zstandard module, which Colab's image has; without it they exit 1 and the
+caller carries on as it did before.
 
 Exit status: 0 done, 1 failed or not in the cache, 2 Drive is not set up for this run.
 Standard library only.
 """
+import fcntl
 import hashlib
 import http.client
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -166,6 +175,78 @@ def cmd_get(cfg, name, dest, sha256=None):
     return 1
 
 
+def cmd_pack(folder, entry, out):
+    """folder/entry as a zstd-compressed tar in `out`: what cmd_unpack takes. Level 3 on every core:
+    1.2 GB of Blender in 7 s on a T4's two cores, 493 MB (measured 2026-12-15)."""
+    try:
+        import zstandard
+    except ImportError:
+        return 1
+    part = out + '.part'
+    tar = subprocess.Popen(['tar', '-cf', '-', '-C', folder, entry], stdout=subprocess.PIPE)
+    try:
+        with open(part, 'wb') as f:
+            zstandard.ZstdCompressor(level=3, threads=-1).copy_stream(tar.stdout, f, read_size=4 * BLOCK,
+                                                                     write_size=4 * BLOCK)
+        if tar.wait() != 0:
+            raise OSError(f'tar ended with {tar.returncode}')
+        os.replace(part, out)
+        return 0
+    finally:
+        if tar.poll() is None:
+            tar.kill()
+            tar.wait()
+        if os.path.exists(part):
+            os.remove(part)
+
+
+def cmd_unpack(cfg, name, dest, tries=2):
+    """Stream a .tar.zst from the cache through zstd into tar: no file in between, and download,
+    decompression and writing overlap. The download is checked against the size and sha256 that Drive
+    keeps for the file, and only then does anything appear in `dest` (unpacked next to it, then renamed)."""
+    try:
+        import zstandard
+    except ImportError:
+        return 1
+    os.makedirs(dest, exist_ok=True)
+    for meta in cached(cfg, name):
+        for attempt in range(tries):
+            t = time.time()
+            tmp = tempfile.mkdtemp(prefix='.unpack-', dir=dest)
+            tar = subprocess.Popen(['tar', '-xf', '-', '-C', tmp], stdin=subprocess.PIPE)
+            try:  # a 1 MiB pipe instead of 64 KiB: 12 s instead of 20 on a T4's two cores (measured)
+                fcntl.fcntl(tar.stdin.fileno(), getattr(fcntl, 'F_SETPIPE_SZ', 1031), BLOCK)
+            except OSError:
+                pass
+            h, got, inflate = hashlib.sha256(), 0, zstandard.ZstdDecompressor().decompressobj()
+            try:
+                status, _, r = call('GET', f"{cfg['api']}/drive/v3/files/{meta['id']}?alt=media", timeout=300)
+                if status != 200:
+                    raise OSError(f'HTTP {status}: {r.read()[:200]!r}')
+                for block in iter(lambda: r.read(BLOCK), b''):
+                    h.update(block)
+                    got += len(block)
+                    tar.stdin.write(inflate.decompress(block))
+                tar.stdin.close()
+                if tar.wait() != 0:
+                    raise OSError(f'tar ended with {tar.returncode}')
+                if got != int(meta.get('size', got)) or meta.get('sha256Checksum') not in (None, h.hexdigest()):
+                    raise OSError(f'校验不对（{got} 字节，sha256 {h.hexdigest()[:12]}…）')
+                for entry in os.listdir(tmp):
+                    shutil.rmtree(os.path.join(dest, entry), ignore_errors=True)
+                    os.rename(os.path.join(tmp, entry), os.path.join(dest, entry))
+                say(f'用 Drive 缓存的 {name}（{got / 1e6:.0f} MB，边下边解 {time.time() - t:.1f} 秒）')
+                return 0
+            except (OSError, ValueError, http.client.HTTPException, zstandard.ZstdError) as e:
+                say(f'从 Drive 解 {name} 第 {attempt + 1} 次失败：{type(e).__name__}: {e}')
+            finally:
+                if tar.poll() is None:
+                    tar.kill()
+                    tar.wait()
+                shutil.rmtree(tmp, ignore_errors=True)
+    return 1
+
+
 def cmd_put(cfg, name, src, remove=False, replace=False):
     try:
         size, sha = os.path.getsize(src), sha256_of(src)
@@ -221,11 +302,15 @@ def cmd_put(cfg, name, src, remove=False, replace=False):
 
 
 def main(argv):
-    if not argv or argv[0] not in ('pull', 'get', 'put'):
+    if not argv or argv[0] not in ('pull', 'get', 'put', 'pack', 'unpack'):
         print(__doc__, file=sys.stderr)
         return 2
     try:
+        if argv[0] == 'pack':
+            return cmd_pack(*argv[1:4])
         cfg = config()
+        if argv[0] == 'unpack':
+            return cmd_unpack(cfg, *argv[1:3])
         if argv[0] == 'pull':
             return cmd_pull(cfg)
         if argv[0] == 'get':
@@ -233,7 +318,7 @@ def main(argv):
         return cmd_put(cfg, argv[1], argv[2], '--remove' in argv[3:], '--replace' in argv[3:])
     except NotSetUp:
         return 2
-    except (OSError, ValueError, KeyError, http.client.HTTPException) as e:
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:
         say(f'Drive {argv[0]} 出错：{type(e).__name__}: {e}')
         return 1
 
