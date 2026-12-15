@@ -5,9 +5,11 @@
 set -uo pipefail
 source "$LIB/lib.sh"
 
+# timed <command…>: run it quietly and say whether it worked and how long it took. TIMED_LOG=<file>
+# keeps its output.
 timed() {
   local t=$EPOCHREALTIME rc
-  "$@" >/dev/null 2>&1; rc=$?
+  "$@" >"${TIMED_LOG:-/dev/null}" 2>&1; rc=$?
   awk -v a="$t" -v b="$EPOCHREALTIME" -v rc="$rc" 'BEGIN { printf "%s（%.1f 秒）\n", (rc == 0 ? "成功" : "失败 " rc), b - a }'
 }
 
@@ -56,8 +58,11 @@ probe() {
     "$bin" -b --factory-startup -P "$JOB/probe_render.py" -- "$dev" 2>/dev/null \
       | awk '/^PROBE/ { print ($3 == "none" ? "没有这种设备" : $3 " 秒") }'
   done
+  # With the GPU script, as jobs/blender.sh runs Blender: it prints which OpenGL renderer EEVEE got, and
+  # stops with 12 on llvmpipe (the CPU). "成功" alone would not tell a GPU frame from a slow CPU one.
   printf 'EEVEE 无头渲染一帧：'
-  timed "$bin" -b --factory-startup -E BLENDER_EEVEE -o /tmp/eevee_#### -f 1
+  TIMED_LOG=/tmp/probe-eevee.log timed "$bin" -b --factory-startup -P "$(gpu_setup_py)" -E BLENDER_EEVEE -o /tmp/eevee_#### -f 1
+  echo "EEVEE 用的渲染器：$(sed -n 's/^GPU_RENDERER //p' /tmp/probe-eevee.log | head -1 | grep . || echo '没有报告（看不出是不是 GPU）')"
 }
 
 probe 2>&1 | tee "$OUT/probe.txt"

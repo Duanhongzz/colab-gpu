@@ -54,10 +54,10 @@ python3 $G/colab_gpu.py run --for 8 --name enc --put in.mov \
 
 **Rules**:
 
-- Credentials live only in environment variables: never print them, write them to a file, commit them or send them to the runtime, and never have the person paste them into the chat.
+- Credentials live only in environment variables: never print them, write them to a file or commit them, and never have the person paste them into the chat. These 4 values are not sent to the runtime; it only gets a short-lived access token (valid for about an hour) that the tool sends every minute, used to delete itself and to read and write the Drive cache.
 - `--gpu L4,T4` is the default. Do not pick A100 or H100 for rendering or encoding (no NVENC, no ray-tracing cores).
 - A job may spend at most `COLAB_MAX_CU` (default 50) compute units, and the tool enforces it: within the cap just run, without asking; do not split a job into several `run`s to get around the cap.
-- Do not `cancel` other sessions' jobs on the account (the tool warns "不要动它们", leave them alone), and run no code on them. Use `sweep --everything` only when the person explicitly asks.
+- Do not `cancel` other sessions' jobs on the account (the tool warns "不要动它们", leave them alone), and run no code on them. Use `sweep --all-mine` (deletes jobs other sessions are running) and `sweep --everything` (also deletes runtimes the person opened in the browser) only when the person explicitly asks.
 - No keep-alive script of your own; no `ALLOW_CPU=1` to render on the CPU; no SSH, web services or tunnels on the runtime, and no mining.
 - If your turn or session is about to end while a job is still running, say so honestly. With no command following it, Colab reclaims the runtime after about 20 minutes (`reclaim_after`); for a frame-range job, the same command later renders only the missing frames.
 
@@ -67,11 +67,12 @@ Whatever goes wrong in `run`, `estimate` or `wait` (missing credentials, bad arg
 
 | Field | Meaning |
 | --- | --- |
-| `state` | `done` finished; `running` the job is still running on the runtime; `partial` `--max-minutes` was reached and all finished frames are fetched; `budget` not enough budget; `failed` the job itself failed; `timeout` a job without frame ranges ran out of time; `error` the tool, the network or the arguments; `interrupted-*` the command was interrupted |
+| `state` | `done` finished; `running` the job is still running on the runtime; `partial` `--max-minutes` was reached and all finished frames are fetched; `budget` not enough budget; `failed` the job itself failed; `timeout` a job without frame ranges ran out of time; `error` the tool, the network or the arguments (when the job itself had ended, `job_state` is there too); `interrupted-*` the command was interrupted |
+| `job_state` | When `state` is `error` although the job itself had ended: how the job ended (`done`, `failed`…). The job is over, but not all of its outputs came home |
 | `next` | The next command, runnable as it is. Absent when there is no next step |
 | `hint` | One sentence on how to handle the situation |
 | `ask_human` | Ask the person only when `true` |
-| `kind` | What went wrong, in one word: `credentials`, `unconfirmed`, `budget`, `no_gpu`, `job_failed`, `already_running`, `usage`, `infra` |
+| `kind` | What went wrong, in one word: `credentials`, `unconfirmed`, `budget`, `no_gpu`, `job_failed`, `already_running`, `too_big`, `usage`, `infra` |
 | `error`, `log_tail` | The tool's error; the last lines of `job.log` when the job failed |
 | `job`, `spec`, `out_dir` | The job name (for `wait` and `cancel`), the GPU used, the output folder |
 | `outputs`, `outputs_count` | The fetched files (at most 10 listed) and how many there are |
@@ -79,7 +80,7 @@ Whatever goes wrong in `run`, `estimate` or `wait` (missing credentials, bad arg
 | `projected` | The estimate for a frame-range job: `seconds_per_frame`, `frames_left`, `minutes`, `cu`, `cu_room` (budget left), `fits`, `frames_that_fit` |
 | `cu` | Compute units this job has spent (a rough estimate; the exact balance is only on the Colab website) |
 | `cleanup` | The clean-up result per runtime: should be `deleted`; act on `UNCONFIRMED` at once |
-| `reclaim_after`, `kept_until` | While the job runs: roughly when Colab starts to reclaim a runtime nobody follows; when the runtime deletes itself at the latest. ISO 8601 with the UTC offset |
+| `reclaim_after` | While the runtime is kept: roughly when it will be gone if no command follows it (reclaimed by Colab as idle; for a job started without `--for`, when it deletes itself for lack of a heartbeat). ISO 8601 with the UTC offset |
 
 ### What the agent does in each situation
 
@@ -90,14 +91,16 @@ Whatever goes wrong in `run`, `estimate` or `wait` (missing credentials, bad arg
 | `state: running` | Run `next` (`wait`) until the state is no longer `running`. |
 | `state: partial` | Run `next` (the same command): it renders the missing frames. |
 | `state: budget`, or an error saying the job is expected to exceed the budget (`kind: budget`) | Lower the settings (samples, resolution, frame count) and start again under another `--name`; if it still does not fit, render only part (`projected.frames_that_fit` is how many more frames fit the budget) and say in your reply how many compute units the rest needs. |
+| `state: error` with a `job_state` | The job itself has ended, but not all outputs came home. If there is a `next` (`wait`), run it: it fetches again. Without `next`, follow `hint`; the outputs need a rerun. |
 | `state: failed` or `timeout` | Read `log_tail` (the full log is `out_dir/job.log`), fix the job and run again; finished frames of a frame-range job are not rendered again. |
 | `kind: no_gpu` | The tool has already tried the other GPUs and retried with backoff: run `next` (the same command) in a few minutes, or add `T4` to `--gpu`. |
 | `kind: already_running` | The runtime this job started earlier is still there: run `next` (`wait`) to reattach, do not rerun. |
 | `kind: usage` | The command line is wrong: fix it as `error` says. |
 | Blender exit code 12 ("找不到 OptiX/CUDA", "在用 CPU 软渲染") | The runtime has a CPU spec or the driver is broken: rerun with `--gpu L4,T4`, and do not add `ALLOW_CPU=1`. |
-| Runtime reclaimed by Colab ("实例已经不在了") | A frame-range job moves to another runtime by itself; when it cannot, run `next` (the same command). Rerun other jobs once. |
+| Runtime reclaimed by Colab ("实例已经不在了") | A frame-range job moves to another runtime by itself; when it cannot, run `next` (the same command). Rerun other jobs once. The same when only a `wait` finds the runtime gone: for a frame-range job `next` is the original `run` command (it renders only the missing frames), for other jobs `hint` gives the original command. |
+| A job with `--for` hits an error and `next` is `wait` | The runtime is kept: reattach as it says rather than rerun. After the same error three times in a row there is no `next` any more: follow `hint`, `cancel` first and then rerun. |
 | A notice that a credential was auto-corrected (extra quotes, `&scope=…`) | Carry on; mention in your reply that the person should fix it when convenient. |
-| Outputs too large | The tool encodes a video on the runtime and brings that back; use `--get` if you only need some files. |
+| Outputs too large (`kind: too_big`) | When there are image frames the tool encodes a video on the runtime and brings that back. When it cannot, the runtime of a job with `--for` is kept: follow `hint` and run `wait <job> --get 'pattern'` to fetch only what you need, or `wait <job> --max-download-mb N` to raise the limit. |
 
 ## Installation and credentials
 
@@ -152,7 +155,7 @@ What `run` does: clean up expired leftover runtimes → upload `--put` items ove
 
 | Option | Meaning |
 | --- | --- |
-| `--for 8` | Return after following for at most 8 minutes (counted from the start of the command); the job runs on on the runtime and `next` is the `wait` that reattaches. Without it: follow until the job ends, which needs a background command, and an interruption deletes the runtime |
+| `--for 8` | Return after following for at most 8 minutes (counted from the start of the command); the job runs on on the runtime and `next` is the `wait` that reattaches. Without it: follow until the job ends, which needs a background command, and an interruption deletes the runtime. It does not bound uploads: when large files that cannot go through Drive would not finish in time, the command says so before any runtime is started |
 | `--name` | The job name, used in the output folder name |
 | `--gpu L4,T4` | GPUs to try, in order. Use `G4` only when you need more GPU memory |
 | `--put local[:path on the runtime]` | Upload a file or folder under `$IN`; repeatable; over 5 MB goes through Drive automatically |
@@ -162,9 +165,9 @@ What `run` does: clean up expired leftover runtimes → upload `--put` items ove
 | `--get glob` | Fetch only matching files under `$OUT`; repeatable |
 | `--to folder` | Where to store the outputs |
 | `--frames 1-2400`, `--frame-files 'frames/####.png'` | Run in frame ranges; what frame files look like (frames already present locally count as done) |
-| `--max-cu N`, `--fill-budget` | This job's budget (not above `COLAB_MAX_CU`); render on even when the estimate is over budget, until the budget is used up |
+| `--max-cu N`, `--fill-budget` | This job's budget (above 0, not above `COLAB_MAX_CU`); render on even when the estimate is over budget, until the budget is used up |
 | `--max-minutes 100` | The longest the job may run (at most 690), then it is stopped |
-| `--drive` | Also upload the outputs to a "Claude 渲染" folder in Google Drive and return links |
+| `--drive` | Also upload the outputs to a "Claude 渲染" folder in Google Drive and return links (done by whichever command ends the job, `wait` included) |
 | `--high-mem`, `--segment-minutes 10`, `--keep-minutes 30`, `--grace-minutes 10`, `--max-download-mb 3000`, `--fps 24`, `--drive-put-mb 5`, `--no-drive-cache`, `--wait-gpu 30`, `--parallel`, `--no-sweep`, `--detach` | See `run -h` |
 
 Outputs go to `/mnt/project-files/renders/<time>-<job name>/` by default (Claude project threads have this shared folder), otherwise to `tmp/colab/<time>-<job name>/` under the current directory. With `--frames` the folder name has no time (`renders/<job name>/`), so running the same job again reuses it.
@@ -202,27 +205,27 @@ python3 $G/colab_gpu.py run --for 8 --name film --put tools/my-film:my-film \
   --get 'frames/*'
 ```
 
-The first time you use an account or a GPU type, you can run a health check: `python3 $G/colab_gpu.py run --for 8 --name probe --script $G/jobs/probe.sh`. It measures NVENC, Cycles with OptiX and on the CPU, and whether EEVEE renders headless; the result is in `probe.txt`.
+The first time you use an account or a GPU type, you can run a health check: `python3 $G/colab_gpu.py run --for 8 --name probe --script $G/jobs/probe.sh`. It measures NVENC, Cycles with OptiX and on the CPU, and whether headless EEVEE renders on the GPU or falls back to CPU rasterizing; the result is in `probe.txt`.
 
 ### Compute unit cap and estimates
 
 The Colab API reports neither your balance nor the rates, so the tool can only estimate: it assumes about 1.8 compute units per hour for T4, 4.8 for L4, 8.7 for G4, 11 for A100 and 15 for H100 (community measurements, rounded up; override with `COLAB_CU_RATES`). Each job's budget is `--max-cu`, which defaults to `COLAB_MAX_CU` and cannot exceed it.
 
 - The tool turns the remaining budget into a time limit at the chosen GPU's rate and stops the job when it is reached.
-- For a frame-range job, once the first range's frames are home it takes the seconds per frame from the gaps between the frame files' times and estimates the remaining frames (`projected` in `SUMMARY`). It counts the rendering only, not startup, installing Blender or compiling shaders, so it is the least the rest can cost and never a false alarm. If that is more than the budget has left, it stops at once and `state` is `budget`; with `--fill-budget` it renders on until the budget is used up. When it cannot see frame files' times, it uses the actual speed of the second range.
-- The measured speed is recorded in `.colab-gpu.json` in the output folder, and so is the spending: a rerun counts against the same budget, and is refused before any runtime is started when it is expected to exceed it. A change to the command or the uploaded files discards the measured speed.
-- `estimate` is the version that only estimates: same arguments as `run`; it trial-renders `--sample 3` frames from the middle of the remaining frames and reports seconds per frame, startup time, expected minutes and compute units; when the job fits, `next` is the `run` command to use. It needs a runtime of its own, so normally just `run`; use it when you want the numbers before deciding. It does not take `--for`: run it as a background command.
+- For a frame-range job, once the first range's frames are home it takes the seconds per frame from the gaps between the frame files' times and estimates the remaining frames (`projected` in `SUMMARY`). With `--frame-files` only the files it matches are timed, so a frame that writes more files (passes, previews) does not skew it. It counts the rendering only, not startup, installing Blender or compiling shaders, so it is the least the rest can cost and never a false alarm. If that is more than the budget has left, it stops at once and `state` is `budget`; with `--fill-budget` it renders on until the budget is used up. When it cannot see frame files' times, or there is no `--frame-files` and the number of files differs from the number of frames, it uses the actual speed of the second range.
+- The measured speed is recorded in `.colab-gpu.json` in the output folder, and so is the spending (a runtime seen being deleted or reclaimed is charged up to that moment; one that went while nobody followed it, up to 30 minutes after it was last seen): a rerun counts against the same budget, and is refused before any runtime is started when it is expected to exceed it. A change to the command or the uploaded files discards the measured speed.
+- `estimate` is the version that only estimates: same arguments as `run`; it trial-renders `--sample 3` frames from the middle of the remaining frames and reports seconds per frame, startup time, expected minutes and compute units; when the job fits, `next` is the `run` command to use. It needs a runtime of its own, so normally just `run`; use it when you want the numbers before deciding. It also takes `--for 8` and runs in the foreground: if it is not done in time it returns `running`, you run the `wait` in `next`, and the `wait` that ends it reports the estimate.
 
 L4 is faster than T4 and also spends fewer compute units per frame (see [measurements](docs/measurements.en.md)). `--gpu L4,T4` falls back to T4 when no L4 is available; for an animation expected to run over an hour you can give `--gpu L4` alone first, and add T4 only if that still fails.
 
 ### Long jobs: frame ranges, `--for`, keep-alive
 
-- **Frame ranges**: the watchdog on the runtime runs one range after another: the first range of 5 frames measures the speed, and each later range takes about `--segment-minutes 10` minutes. They all run on the same runtime, with no pause between ranges. Each finished range is fetched and accounted for right away; a failed range is retried once. Running the same command again renders only the missing frames.
-- **`--for` and `wait`**: a `run` with `--for` starts the job and follows it, and returns `running` when the time is up; the job runs on on the runtime and does not need the command to stay alive. The `wait` in `next` reattaches: it shows progress, fetches outputs and deletes the runtime when the job is done. Interrupting `wait` does not delete the runtime, so just `wait` again. When this machine (or the project's shared `renders/`) records only one running job, `wait` can leave out the job name; it never picks up another session's job. `cancel` always needs the job name.
+- **Frame ranges**: the watchdog on the runtime runs one range after another: the first range of 5 frames measures the speed, and each later range takes about `--segment-minutes 10` minutes. They all run on the same runtime, with no pause between ranges. Each finished range is fetched and accounted for right away; the frames of the range still rendering are left on the runtime until it is done (a file may be half written); a failed range is retried once. Running the same command again renders only the missing frames.
+- **`--for` and `wait`**: a `run` with `--for` starts the job and follows it, and returns `running` when the time is up; the job runs on on the runtime and does not need the command to stay alive. The `wait` in `next` reattaches: it shows progress, fetches outputs and deletes the runtime when the job is done. Interrupting `wait` does not delete the runtime, so just `wait` again. When this machine records only one running job, `wait` can leave out the job name; a job started by another thread of the project (known only from the shared `renders/`) is picked up only when you name it, and another session's job never. `wait` also takes `--get` and `--max-download-mb` (for that fetch only). A `wait --for` that looks in on a job started without `--for` does not delete its runtime, but such a job lives on heartbeats, so keep running `next`. `cancel` always needs the job name; it also succeeds when the runtime is already gone.
 - **Not reclaimed as idle**: Colab reclaims a runtime in which no code has run through Colab for about 25 minutes, however busy the GPU is. File transfers do not count, and neither does code the runtime runs in its own kernel; only code run through Colab MCP does. So while `run`, `wait` or `estimate` follows a job, it runs `pass` on **the job's own runtime** through MCP every 4 minutes, also during long fetches; other runtimes on the account are never touched. **Do not write a keep-alive script of your own.** The cost: with no command following, nothing keeps the runtime alive, and it is reclaimed after about 20 minutes (`reclaim_after` in `SUMMARY`). So within a turn, run one `next` after another; if the runtime is reclaimed after the session ends, a frame-range job continues with the same command, and other jobs are rerun.
 - **Nobody fetches a finished job**: the outputs stay on the runtime for `--keep-minutes 30` minutes, then it deletes itself.
-- **Rescue first on errors**: for a job without `--for`, when the driver fails (runtime not responding, network down too long), it first stops the job, spends about 90 seconds fetching the frames already rendered in `$OUT`, then deletes the runtime; the last frame may be incomplete and is discarded and rendered again. For a job with `--for`, the runtime is not deleted and the job runs on; `next` is `wait`: reattach as it says rather than rerun, or a second runtime is started.
-- **A reclaimed runtime is replaced**: if Colab reclaims the runtime midway, a frame-range job automatically moves to another runtime and renders the rest (at most twice).
+- **Rescue first on errors**: for a job without `--for`, when the driver fails (runtime not responding, network down too long), it first stops the job, spends about 90 seconds fetching the frames already rendered in `$OUT`, then deletes the runtime; the last frame may be incomplete and is discarded and rendered again. For a job with `--for`, the runtime is not deleted and the job runs on; `next` is `wait`: reattach as it says rather than rerun, or a second runtime is started; after the same error three times in a row there is no `next` any more, and `hint` says to `cancel` and then rerun. When the job has ended but not all outputs came home, `state` is `error` (not `done`) and `job_state` says how the job ended.
+- **A reclaimed runtime is replaced**: if Colab reclaims the runtime midway, a frame-range job automatically moves to another runtime and renders the rest (at most twice); if every frame is already home by then, the job simply counts as done.
 - **Outputs too large**: above `--max-download-mb`, the largest group of image frames is encoded into an H.264 video on the runtime (with NVENC when available) and brought back instead, leaving the frames on the runtime. Frame-range jobs are not affected, since frames come back with each range.
 - **The older way, without `--for`**: `run` follows until the job ends (run it as a background command; in Claude cloud sessions those last at most 2 hours and are stopped when the turn ends). When `--max-minutes` plus startup and uploads comes to over 110 minutes, it follows for 100 minutes and then returns by itself. `run --detach` returns right after starting the job.
 
@@ -242,7 +245,7 @@ The `drive.file` scope only sees files this tool created, and cannot touch anyth
 1. A job without `--for`, on a normal finish, job failure, timeout, an error in the driver itself, or SIGTERM, SIGINT or SIGHUP: the driver deletes the runtime in `finally`, and only counts it as deleted once it gets a 404.
 2. A job with `--for` (or `--detach`): `run` or `wait` deletes the runtime once the job has ended and its outputs are home; when the command is interrupted or fails, nothing is deleted and the job runs on, covered by 3 and 4 below.
 3. The runtime deletes itself when nobody is watching: without `--for`, if the watchdog gets no heartbeat for 10 minutes (`--grace-minutes`), it kills the job and deletes the runtime; with `--for`, it deletes itself when nobody fetches the outputs within `--keep-minutes` minutes after the job ends (by then Colab has usually reclaimed it as idle anyway). Self-delete first uses the runtime's local runtime management service (no token needed; the runtime disappears from the API within 3 seconds), and otherwise calls the API with the short-lived access token the driver sends every minute. It keeps retrying and never gives up midway. If the watchdog itself crashes, the runtime is still not left alone: the job runs on to the hard deadline, then the job is stopped and the runtime deleted.
-4. In any case: the runtime id contains its deadline (`claude-d<minute>-xxxxxx`); after it passes, the watchdog deletes the runtime, and the next `run` or `sweep` also deletes expired ones (`swept` in `SUMMARY` lists what was cleaned up). It never touches runtimes the person opened in the browser (unless `sweep --everything`), nor unexpired runtimes of other jobs started by this tool.
+4. In any case: the runtime id contains its deadline (`claude-d<minute>-xxxxxx`); after it passes, the watchdog deletes the runtime, and the next `run` or `sweep` also deletes expired ones (`swept` in `SUMMARY` lists what was cleaned up). It never touches runtimes the person opened in the browser (unless `sweep --everything`), nor unexpired runtimes of other jobs started by this tool (unless `sweep --all-mine`).
 5. The compute unit cap: each job's budget becomes a time limit, and the job stops when it is reached; a frame-range job expected to exceed the budget stops early.
 
 ### Pitfalls
@@ -255,7 +258,7 @@ The `drive.file` scope only sees files this tool created, and cannot touch anyth
 
 ## Measurements
 
-Speeds, usage and other details measured on real runtimes are in [docs/measurements.en.md](docs/measurements.en.md). A few numbers that come up often: an L4 is ready 5–38 seconds after it is requested; with the cache, Blender is installed in about 41 seconds; EEVEE at 1080p and 16 samples takes about 3.7 seconds per frame on L4 and 13 on T4; every request to a runtime costs about a second.
+Speeds, usage and other details measured on real runtimes are in [docs/measurements.en.md](docs/measurements.en.md). A few numbers that come up often: an L4 is ready 5–38 seconds after it is requested (12 cores, 52 GB of memory; a T4 has only 2 cores and 12 GB); with the cache, Blender is installed in about 41 seconds; EEVEE at 1080p and 16 samples takes about 3.7 seconds per frame on L4 and 13 on T4; every request to a runtime costs about a second.
 
 ## Development and tests
 
@@ -273,6 +276,7 @@ No credentials needed and no connection to Google: `tests/mock_colab.py` simulat
 | `tests/test_unattended.py` | Jobs that finish with nobody watching: budget, frame ranges, reruns that render only missing frames, `--detach` and `wait`, replacing a reclaimed runtime, `estimate` |
 | `tests/test_agent_speed.py` | What an agent pays: requests to start a job, how soon its end is noticed, `--for` and `next`, the estimate inside `run`, the length of `SUMMARY` |
 | `tests/test_review_fixes.py` | Regression tests for the 18 findings of the 2026-12-13 code review |
+| `tests/test_review_1215.py` | Regression tests for the 20 findings of the 2026-12-15 code review |
 | `tests/test_keepalive.py` | Keep-alive: the simulated Colab reclaims runtimes that ran no code through MCP |
 | `tests/test_report_fixes.py` | Fixes from the EEVEE usage report: bundled fetch, EGL, the shader cache |
 | `tests/test_setup.py` | Every problem `doctor --setup` can detect, without ever printing a credential |
